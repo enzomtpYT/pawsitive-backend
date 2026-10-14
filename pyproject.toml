@@ -1,0 +1,17 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.143.1",
+]
+
+[dependency-groups]
+dev = [
+    "fastapi[standard]>=0.143.1",
+    "poethepoet>=0.48.0",
+    "ruff>=0.17.0",
+    "ty>=0.0.87",
+]
