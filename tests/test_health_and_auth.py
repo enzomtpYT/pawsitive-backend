@@ -56,13 +56,38 @@ def test_oauth_callback_jwt_refresh_and_me(client: TestClient) -> None:
     assert me_res.status_code == 200
     assert me_res.json()["id"] == tokens["user"]["id"]
 
-    # Refresh token flow
+    # Refresh token flow with single-use rotation
     ref_res = client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh_token},
     )
     assert ref_res.status_code == 200
-    assert "access_token" in ref_res.json()
+    ref_data = ref_res.json()
+    assert "access_token" in ref_data
+    assert "refresh_token" in ref_data
+    new_refresh_token = ref_data["refresh_token"]
+
+    # Using the new rotated refresh token succeeds and issues another fresh token
+    second_ref = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": new_refresh_token},
+    )
+    assert second_ref.status_code == 200
+    third_refresh_token = second_ref.json()["refresh_token"]
+
+    # Re-using any already-used refresh_token fails and triggers family invalidation
+    reuse_res = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert reuse_res.status_code == 401
+
+    # Because reuse was detected, even third_refresh_token is now revoked (family invalidation)
+    invalidated_res = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": third_refresh_token},
+    )
+    assert invalidated_res.status_code == 401
 
 
 def test_scoped_api_tokens_and_heart_rate_scope_isolation(
@@ -82,7 +107,7 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
     token_data = create_res.json()
     raw_pat = token_data["raw_token"]
     token_id = token_data["id"]
-    assert raw_pat.startswith("hp_pat_")
+    assert raw_pat.startswith("paw_pat_")
 
     pat_headers = {"Authorization": f"Bearer {raw_pat}"}
 

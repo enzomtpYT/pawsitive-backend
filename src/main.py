@@ -1,9 +1,12 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from src.api.v1 import api_v1_router
 from src.core.config import get_settings
@@ -89,11 +92,6 @@ def create_app() -> FastAPI:
 
     application.post("/oauth2/revoke", status_code=200, tags=["Auth"])(revoke_oauth_token)
 
-    from pathlib import Path
-
-    from fastapi.responses import FileResponse
-    from fastapi.staticfiles import StaticFiles
-
     static_path = Path(settings.static_dir)
     if not static_path.exists():
         local_static = Path("./static")
@@ -101,16 +99,30 @@ def create_app() -> FastAPI:
             static_path = local_static
 
     if static_path.exists() and (static_path / "index.html").is_file():
-        assets_dir = static_path / "assets"
+        resolved_static = static_path.resolve()
+        assets_dir = resolved_static / "assets"
         if assets_dir.exists():
             application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @application.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
-            target = static_path / full_path
-            if full_path and target.is_file():
+            clean_path = full_path.strip().lstrip("/")
+            if (
+                clean_path.startswith("api/")
+                or clean_path.startswith("oauth2/")
+                or clean_path in ("api", "oauth2", "health", "docs", "redoc", "openapi.json")
+            ):
+                raise HTTPException(status_code=404, detail="Not Found")
+
+            try:
+                target = (resolved_static / clean_path).resolve()
+                target.relative_to(resolved_static)
+            except (ValueError, RuntimeError):
+                raise HTTPException(status_code=404, detail="Not Found") from None
+
+            if clean_path and target.is_file():
                 return FileResponse(target)
-            return FileResponse(static_path / "index.html")
+            return FileResponse(resolved_static / "index.html")
     else:
         application.get("/", tags=["Health"])(health_check)
 

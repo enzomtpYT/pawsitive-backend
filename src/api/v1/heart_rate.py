@@ -32,7 +32,7 @@ from src.core.security import (
     hash_api_token,
     now_ms,
 )
-from src.models.user import ApiToken, User
+from src.models.user import ApiToken, RefreshToken, User
 from src.schemas.heart_rate import (
     HeartRateLatestResponse,
     HeartRateWriteRequest,
@@ -100,12 +100,14 @@ async def stream_real_time_heart_rate(
     response_mode: str = Query(default="json"),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Real-time WebSocket telemetry stream."""
+    """Live bidirectional WebSocket stream of heart rate telemetry."""
+    # Authenticate token from query param or subprotocol
     raw_token = access_token
     if not raw_token:
-        auth_header = websocket.headers.get("authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            raw_token = auth_header.removeprefix("Bearer ").strip()
+        # Check Sec-WebSocket-Protocol header fallback
+        protocol_header = websocket.headers.get("sec-websocket-protocol")
+        if protocol_header:
+            raw_token = protocol_header.split(",")[0].strip()
 
     if not raw_token:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -160,7 +162,7 @@ async def validate_token(
         stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         expires_in = 31536000
-        client_id = "healthplatform-api-client"
+        client_id = "pawsitive-api-client"
         if token_row is not None:
             client_id = token_row.id
             if token_row.expires_at is not None:
@@ -185,7 +187,7 @@ async def validate_token(
 
     return TokenValidationResponse(
         token=raw_token,
-        client_id="healthplatform-oidc-client",
+        client_id="pawsitive-oidc-client",
         expires_in=expires_in,
         profile_id=auth.user_id,
         scopes=auth.scopes,
@@ -211,6 +213,7 @@ async def get_telemetry_profile(
 
 @router.post("/oauth2/revoke", status_code=status.HTTP_200_OK)
 async def revoke_oauth_token(
+    request: Request,
     token: str | None = Form(default=None),
     payload: dict[str, Any] | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
@@ -220,12 +223,61 @@ async def revoke_oauth_token(
     if not raw_token and payload and isinstance(payload, dict):
         raw_token = payload.get("token")
 
-    if raw_token and raw_token.startswith(API_TOKEN_PREFIX):
+    auth_header = request.headers.get("authorization")
+    auth_ctx: AuthContext | None = None
+    if auth_header and auth_header.startswith("Bearer "):
+        caller_token = auth_header.removeprefix("Bearer ").strip()
+        try:
+            auth_ctx = await authenticate_token_string(caller_token, db)
+        except HTTPException:
+            auth_ctx = None
+
+    if not raw_token:
+        if auth_ctx and auth_header:
+            raw_token = auth_header.removeprefix("Bearer ").strip()
+        else:
+            return {"status": "ok"}
+
+    if raw_token.startswith(API_TOKEN_PREFIX):
         token_hash = hash_api_token(raw_token)
         stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         if token_row is not None:
+            if auth_ctx and auth_ctx.user_id != token_row.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot revoke token belonging to another user",
+                )
             token_row.is_revoked = True
             await db.commit()
+        return {"status": "ok"}
+
+    try:
+        decoded = decode_jwt_token(raw_token)
+        jti = decoded.get("jti")
+        sub = decoded.get("sub")
+        if auth_ctx and auth_ctx.user_id != sub:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot revoke token belonging to another user",
+            )
+        if jti:
+            stmt = select(RefreshToken).where(RefreshToken.jti == jti)
+            stored_refresh = (await db.execute(stmt)).scalar_one_or_none()
+            if stored_refresh is not None:
+                stored_refresh.is_revoked = True
+                stored_refresh.revoked_at = now_ms()
+                await db.commit()
+        elif sub:
+            stmt = select(RefreshToken).where(
+                RefreshToken.user_id == sub, RefreshToken.is_revoked.is_(False)
+            )
+            rows = (await db.execute(stmt)).scalars().all()
+            for r in rows:
+                r.is_revoked = True
+                r.revoked_at = now_ms()
+            await db.commit()
+    except (jwt.PyJWTError, ValueError):
+        pass
 
     return {"status": "ok"}

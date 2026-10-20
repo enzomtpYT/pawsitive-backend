@@ -1,13 +1,14 @@
 import hashlib
 import secrets
 import time
+import uuid
 from typing import Any
 
 import jwt
 
 from src.core.config import get_settings
 
-API_TOKEN_PREFIX = "hp_pat_"
+API_TOKEN_PREFIX = "paw_pat_"
 
 # Standard scopes for Pawsitive sync, backup, and wearable heart-rate integration
 DEFAULT_SCOPES = [
@@ -51,16 +52,21 @@ def create_access_token(
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, jti: str | None = None) -> tuple[str, str, int]:
     settings = get_settings()
     now_sec = int(time.time())
+    if not jti:
+        jti = str(uuid.uuid4())
+    expires_at_ms = (now_sec + (settings.refresh_token_expire_days * 86400)) * 1000
     payload: dict[str, Any] = {
         "sub": subject,
         "type": "refresh",
+        "jti": jti,
         "iat": now_sec,
         "exp": now_sec + (settings.refresh_token_expire_days * 86400),
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    token = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return token, jti, expires_at_ms
 
 
 def decode_jwt_token(token: str) -> dict[str, Any]:

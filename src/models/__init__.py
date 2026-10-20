@@ -5,7 +5,7 @@ from src.models.taxonomy import (
     CustomTagModel,
     ReminderModel,
 )
-from src.models.user import ApiToken, OAuthAccount, User, UserSettings
+from src.models.user import ApiToken, OAuthAccount, RefreshToken, User, UserSettings
 
 __all__ = [
     "ApiToken",
@@ -15,6 +15,7 @@ __all__ = [
     "DayEntryModel",
     "EntryPhotoModel",
     "OAuthAccount",
+    "RefreshToken",
     "ReminderModel",
     "User",
     "UserSettings",

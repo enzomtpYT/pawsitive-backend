@@ -16,7 +16,7 @@ from src.core.security import (
     generate_api_token,
     now_ms,
 )
-from src.models.user import ApiToken, OAuthAccount, User, UserSettings
+from src.models.user import ApiToken, OAuthAccount, RefreshToken, User, UserSettings
 from src.schemas.auth import (
     ApiTokenCreatedResponse,
     ApiTokenCreateRequest,
@@ -106,7 +106,7 @@ class AuthService:
             username=provider_info["username"],
             avatar_url=provider_info.get("avatar_url"),
         )
-        return AuthService.issue_tokens_for_user(user)
+        return await AuthService.issue_tokens_for_user(db, user)
 
     @staticmethod
     async def _fetch_provider_identity(
@@ -224,21 +224,20 @@ class AuthService:
                         detail="Failed to fetch Discord user profile",
                     )
                 data = user_res.json()
-                avatar_hash = data.get("avatar")
                 user_id = str(data["id"])
+                username = data.get("global_name") or data.get("username") or f"discord_{user_id}"
+                avatar = data.get("avatar")
                 avatar_url = (
-                    f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.png"
-                    if avatar_hash
-                    else None
+                    f"https://cdn.discordapp.com/avatars/{user_id}/{avatar}.png" if avatar else None
                 )
                 return {
                     "id": user_id,
                     "email": data.get("email"),
-                    "username": data.get("username") or f"discord_{user_id}",
+                    "username": str(username),
                     "avatar_url": avatar_url,
                 }
 
-            # Google OAuth2
+            # Google provider
             if not settings.google_client_id or not settings.google_client_secret:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -253,6 +252,7 @@ class AuthService:
                     "code": code,
                     "redirect_uri": redirect_uri or settings.google_redirect_uri,
                 },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
             if token_res.status_code != 200:
                 raise HTTPException(
@@ -352,10 +352,22 @@ class AuthService:
         return user
 
     @staticmethod
-    def issue_tokens_for_user(user: User) -> AuthTokenResponse:
+    async def issue_tokens_for_user(db: AsyncSession, user: User) -> AuthTokenResponse:
         settings = get_settings()
         access_token = create_access_token(subject=user.id)
-        refresh_token = create_refresh_token(subject=user.id)
+        refresh_token, jti, expires_at_ms = create_refresh_token(subject=user.id)
+
+        # DB-backed tracking of active JTI for single-use rotation
+        db_refresh = RefreshToken(
+            user_id=user.id,
+            jti=jti,
+            expires_at=expires_at_ms,
+            is_revoked=False,
+            created_at=now_ms(),
+        )
+        db.add(db_refresh)
+        await db.commit()
+
         return AuthTokenResponse(
             access_token=access_token,
             refresh_token=refresh_token,
@@ -380,14 +392,59 @@ class AuthService:
                 detail="Token is not a refresh token",
             )
 
-        user_id = str(payload.get("sub", ""))
+        user_id = str(payload.get("sub", "")).strip()
+        jti = payload.get("jti")
+        if not jti:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token missing JTI identifier",
+            )
+
+        stmt = select(RefreshToken).where(RefreshToken.jti == jti)
+        stored_token = (await db.execute(stmt)).scalar_one_or_none()
+
+        if stored_token is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token not recognized",
+            )
+
+        if stored_token.is_revoked:
+            # Token reuse detected: invalidate all sessions for this user
+            revoke_all_stmt = select(RefreshToken).where(
+                RefreshToken.user_id == user_id, RefreshToken.is_revoked.is_(False)
+            )
+            all_user_tokens = (await db.execute(revoke_all_stmt)).scalars().all()
+            for tok in all_user_tokens:
+                tok.is_revoked = True
+                tok.revoked_at = now_ms()
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Revoked refresh token reuse detected. All sessions invalidated.",
+            )
+
+        if stored_token.expires_at < now_ms():
+            stored_token.is_revoked = True
+            stored_token.revoked_at = now_ms()
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token has expired",
+            )
+
         user = await db.get(User, user_id)
         if user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User account no longer exists",
             )
-        return AuthService.issue_tokens_for_user(user)
+
+        # Single-use rotation: revoke used token, then issue new pair
+        stored_token.is_revoked = True
+        stored_token.revoked_at = now_ms()
+
+        return await AuthService.issue_tokens_for_user(db, user)
 
     @staticmethod
     async def create_user_api_token(
