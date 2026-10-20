@@ -1,17 +1,58 @@
 [project]
-name = "backend"
-version = "0.1.0"
-description = "Add your description here"
+name = "healthplatform-backend"
+version = "1.0.0"
+description = "Local-First cloud synchronization, full backup, media storage, and OAuth2 backend for HealthPlatform"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.143.1",
+    "aiosqlite>=0.20.0",
+    "asyncpg>=0.30.0",
+    "boto3>=1.35.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "pyjwt>=2.9.0",
+    "python-multipart>=0.0.12",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "uvicorn[standard]>=0.32.0",
 ]
 
 [dependency-groups]
 dev = [
-    "fastapi[standard]>=0.143.1",
-    "poethepoet>=0.48.0",
-    "ruff>=0.17.0",
-    "ty>=0.0.87",
+    "fastapi[standard]>=0.115.0",
+    "poethepoet>=0.31.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.9.0",
+    "ty>=0.0.1a0",
+    "vulture>=2.13",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "T20"]
+ignore = ["B008"]
+
+[tool.vulture]
+min_confidence = 80
+paths = ["src", "tests"]
+
+[tool.poe.tasks]
+dev = "uvicorn src.main:app --reload --host 0.0.0.0 --port 8000"
+lint = "ruff check src tests"
+format = "ruff format --check src tests"
+typecheck = "ty check src tests"
+deadcode = "vulture src tests"
+test = "pytest -v"
+check = ["lint", "format", "typecheck", "deadcode", "test"]

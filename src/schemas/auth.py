@@ -1,0 +1,67 @@
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.core.security import DEFAULT_SCOPES
+
+OAuthProvider = Literal["discord", "google", "voidauth"]
+
+
+class OAuthAuthorizeResponse(BaseModel):
+    provider: OAuthProvider
+    authorization_url: str
+    state: str
+
+
+class OAuthCallbackRequest(BaseModel):
+    code: str
+    redirect_uri: str | None = None
+    code_verifier: str | None = None
+
+
+class TokenRefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class UserProfileSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    email: str | None = None
+    username: str
+    avatar_url: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class AuthTokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "Bearer"
+    expires_in: int
+    user: UserProfileSchema
+
+
+class ApiTokenCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    scopes: list[str] = Field(default_factory=lambda: list(DEFAULT_SCOPES))
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class ApiTokenInfoSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    token_prefix: str
+    scopes: list[str]
+    last_used_at: int | None = None
+    expires_at: int | None = None
+    is_revoked: bool
+    created_at: int
+
+
+class ApiTokenCreatedResponse(ApiTokenInfoSchema):
+    """Returned only once upon creation; contains the raw secret token."""
+
+    raw_token: str

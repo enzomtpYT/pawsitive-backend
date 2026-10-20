@@ -1,0 +1,120 @@
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from src.api.v1 import api_v1_router
+from src.core.config import get_settings
+from src.core.database import dispose_engine, get_engine, init_db
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    await init_db()
+    yield
+    await dispose_engine()
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    # Public OpenAPI documentation is available in development/testing; disabled in production
+    openapi_url = "/openapi.json" if settings.environment != "production" else None
+    docs_url = "/docs" if settings.environment != "production" else None
+    redoc_url = "/redoc" if settings.environment != "production" else None
+
+    application = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        description=(
+            "Local-First LWW synchronization, full cloud backup, pluggable S3/Local media "
+            "storage, and OAuth2 + Scoped API Token backend for HealthPlatform."
+        ),
+        lifespan=lifespan,
+        openapi_url=openapi_url,
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+    )
+
+    # In production, wildcard CORS origins must not reflect credentials
+    allow_credentials = True
+    if settings.environment == "production" and (
+        "*" in settings.cors_origins or settings.cors_origins == ["*"]
+    ):
+        allow_credentials = False
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=allow_credentials,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.get("/health", tags=["Health"])
+    async def health_check() -> dict[str, Any]:
+        from sqlalchemy import text
+
+        db_status = "connected"
+        try:
+            engine = get_engine()
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        except Exception as e:
+            db_status = f"unhealthy: {e}"
+
+        return {
+            "service": settings.app_name,
+            "status": "healthy" if db_status == "connected" else "degraded",
+            "database": db_status,
+            "version": settings.app_version,
+            "storage_backend": settings.storage_backend,
+            "features": [
+                "oauth2_discord_google",
+                "scoped_api_tokens",
+                "entry_sync",
+                "unified_state_sync",
+                "cloud_backup_v2_and_legacy",
+                "media_storage_deduplicated",
+                "lww_conflict_resolution",
+                "heart_rate_scope_ready",
+            ],
+        }
+
+    application.include_router(api_v1_router)
+
+    from src.api.v1.heart_rate import revoke_oauth_token
+
+    application.post("/oauth2/revoke", status_code=200, tags=["Auth"])(revoke_oauth_token)
+
+    from pathlib import Path
+
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
+    static_path = Path(settings.static_dir)
+    if not static_path.exists():
+        local_static = Path("./static")
+        if local_static.exists():
+            static_path = local_static
+
+    if static_path.exists() and (static_path / "index.html").is_file():
+        assets_dir = static_path / "assets"
+        if assets_dir.exists():
+            application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            target = static_path / full_path
+            if full_path and target.is_file():
+                return FileResponse(target)
+            return FileResponse(static_path / "index.html")
+    else:
+        application.get("/", tags=["Health"])(health_check)
+
+    return application
+
+
+app = create_app()
