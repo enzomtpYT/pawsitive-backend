@@ -1,4 +1,4 @@
-# HealthPlatform Backend (`Backend`) – Strict AI Agent Guidelines & Architecture Rules
+# Pawsitive Backend (`Backend`) – Strict AI Agent Guidelines & Architecture Rules
 
 > **CRITICAL DIRECTIVE FOR ALL AI AGENTS (Gemini, Claude, Copilot, Cursor, etc.)**:
 > This document defines the mandatory architectural invariants, security rules, privacy constraints, and coding standards for the `Backend/` directory. **You must strictly obey every instruction in this file without exception.**
@@ -7,10 +7,10 @@
 
 ## 1. Project Identity & Architecture Mandate
 
-- **Project Name**: **HealthPlatform Backend** (`healthplatform-backend`).
+- **Project Name**: **Pawsitive Backend** (`pawsitive-backend`).
 - **Core Role**: Asynchronous, local-first cloud synchronization, dual-format backup/restore, photo media deduplication, and OAuth2/OIDC/API token server for **Pawsitive** and wearable heart-rate integrations.
 - **Python Standard**: Strictly **Python 3.12+** using modern type syntax (`X | Y` union operators, `list[T]`, `dict[K, V]`, `type` aliases).
-- **Submodule Coordination**: `Backend/` is an independent Git submodule wired to `https://github.com/enzomtpYT/HealthPlatform-Backend`. Commit changes inside `Backend/` first with Conventional Commits before updating the parent monorepo pointer.
+- **Submodule Coordination**: `Backend/` is an independent Git submodule wired to `https://github.com/enzomtpYT/pawsitive-backend`. Commit changes inside `Backend/` first with Conventional Commits before updating the parent monorepo pointer.
 
 ---
 

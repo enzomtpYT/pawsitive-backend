@@ -1,10 +1,10 @@
-# HealthPlatform Backend 🛡️
+# Pawsitive Backend 🛡️
 
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://python.org)
 [![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0+-D71F00?logo=sqlalchemy&logoColor=white)](https://sqlalchemy.org)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20JSONB-4169E1?logo=postgresql&logoColor=white)](https://postgresql.org)
-[![Architecture](https://img.shields.io/badge/Architecture-Local--First%20%2B%20LWW%20Sync-003B57)](https://github.com/enzomtpYT/HealthPlatform)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20%2B%20JSONB-4169E1?logo=postgresql&logoColor=white)](https://postgresql.org)
+[![Architecture](https://img.shields.io/badge/Architecture-Local--First%20%2B%20LWW%20Sync-003B57)](https://github.com/enzomtpYT/pawsitive)
 [![Tooling](https://img.shields.io/badge/Tooling-uv%20%2B%20Ruff%20%2B%20Ty%20%2B%20Vulture-2E7D32)](https://docs.astral.sh/uv/)
 [![License](https://img.shields.io/badge/License-Proprietary-red)]()
 
@@ -35,7 +35,7 @@ graph TD
         Wearable["Wearable Heart Rate Stream"]
     end
 
-    subgraph Backend ["HealthPlatform Backend (FastAPI)"]
+    subgraph Backend ["Pawsitive Backend (FastAPI)"]
         Router["API Gateway / Dependencies (deps.py)"]
         AuthSvc["Auth Service (VoidAuth / Discord / Google / PAT)"]
         SyncSvc["Sync Engine (LWW Delta Conflict Resolution)"]
@@ -210,7 +210,7 @@ uv run poe dev
 
 ## 7. Docker & Production Deployment
 
-A production-ready `docker-compose.yml` is included coordinating the complete HealthPlatform stack:
+A production-ready `docker-compose.yml` is included coordinating the complete Pawsitive stack:
 - **`gateway`**: High-performance Nginx reverse proxy on `${GATEWAY_PORT:-8080}` with persistent WebSocket streaming support.
 - **`backend`**: FastAPI service serving the API, real-time telemetry WebSocket, and embedding the compiled React Web UI directly into `/app/static` via `StaticFiles` (zero standalone frontend container needed at runtime).
 - **`db`**: PostgreSQL 17 database with automatic healthchecks.
@@ -307,4 +307,4 @@ For scenarios where the Web Dashboard must be hosted on an isolated static CDN o
 
 ---
 
-*Part of the [HealthPlatform](https://github.com/enzomtpYT/HealthPlatform) open health ecosystem.*
+*Part of the [HealthPlatform](https://github.com/enzomtpYT/pawsitive) open health ecosystem.*

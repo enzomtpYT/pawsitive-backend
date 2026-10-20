@@ -1,1 +1,1 @@
-"""Test suite for HealthPlatform Backend."""
+"""Test suite for Pawsitive Backend."""

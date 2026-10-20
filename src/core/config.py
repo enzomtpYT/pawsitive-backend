@@ -14,14 +14,14 @@ class Settings(BaseSettings):
     )
 
     # Application
-    app_name: str = "HealthPlatform Backend"
+    app_name: str = "Pawsitive Backend"
     app_version: str = "1.0.0"
     environment: Literal["development", "production", "testing"] = "development"
     cors_origins: list[str] = ["*"]
     static_dir: str = "/app/static"
 
     # Database (PostgreSQL in Docker/prod, SQLite async fallback for local dev/tests)
-    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/healthplatform"
+    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/pawsitive"
     db_pool_size: int = 20
     db_max_overflow: int = 10
     db_pool_recycle: int = 1800

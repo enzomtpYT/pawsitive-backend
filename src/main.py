@@ -33,7 +33,7 @@ def create_app() -> FastAPI:
         version=settings.app_version,
         description=(
             "Local-First LWW synchronization, full cloud backup, pluggable S3/Local media "
-            "storage, and OAuth2 + Scoped API Token backend for HealthPlatform."
+            "storage, and OAuth2 + Scoped API Token backend for Pawsitive."
         ),
         lifespan=lifespan,
         openapi_url=openapi_url,
