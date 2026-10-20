@@ -48,12 +48,14 @@ router = APIRouter(tags=["Telemetry & Heart Rate"])
 async def write_heart_rate(
     payload: HeartRateWriteRequest,
     auth: AuthContext = Depends(require_scope("data:heart_rate:write")),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     """Ingest heart rate reading for the authenticated user."""
     await HeartRateService.record_sample(
         user_id=auth.user_id,
         heart_rate=payload.data.heart_rate,
         measured_at=payload.measured_at,
+        db=db,
     )
     return {"status": "ok"}
 
@@ -72,9 +74,10 @@ async def read_latest_heart_rate(
         description="Response format: 'json' or 'text_plain_only_heart_rate'",
     ),
     auth: AuthContext = Depends(require_scope("data:heart_rate:read")),
+    db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Read the latest recorded heart rate reading for the authenticated user."""
-    sample = HeartRateService.get_latest_sample(auth.user_id)
+    sample = await HeartRateService.get_latest_sample(auth.user_id, db=db)
     if sample is None:
         raise HTTPException(
             status_code=status.HTTP_412_PRECONDITION_FAILED,
@@ -202,7 +205,8 @@ async def get_telemetry_profile(
     """Get profile information for telemetry clients."""
     user = await db.get(User, auth.user_id)
     username = user.username if user else "user"
-    has_heart_rate = HeartRateService.get_latest_sample(auth.user_id) is not None
+    sample = await HeartRateService.get_latest_sample(auth.user_id, db=db)
+    has_heart_rate = sample is not None
     return ProfileResponse(
         channel="",
         username=username,

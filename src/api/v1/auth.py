@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.deps import AuthContext, get_auth_context
+from src.api.deps import AuthContext, get_auth_context, require_token_minting_permission
 from src.core.database import get_db
 from src.models.user import User
 from src.schemas.auth import (
@@ -53,11 +53,11 @@ async def oauth_callback(
 
 
 @router.post("/refresh", response_model=AuthTokenResponse)
-async def refresh_tokens(
+async def refresh_access_token(
     payload: TokenRefreshRequest,
     db: AsyncSession = Depends(get_db),
 ) -> AuthTokenResponse:
-    """Refresh an expired access token using a valid refresh token."""
+    """Rotate single-use refresh token and issue a fresh access + refresh token pair."""
     return await AuthService.refresh_user_tokens(db=db, refresh_token=payload.refresh_token)
 
 
@@ -80,16 +80,22 @@ async def get_current_user_profile(
 )
 async def create_api_token(
     payload: ApiTokenCreateRequest,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(require_token_minting_permission),
     db: AsyncSession = Depends(get_db),
 ) -> ApiTokenCreatedResponse:
     """Create a new Scoped Personal Access Token (for Pawsitive sync or wearable widgets)."""
-    return await AuthService.create_user_api_token(db=db, user_id=auth.user_id, req=payload)
+    return await AuthService.create_user_api_token(
+        db=db,
+        user_id=auth.user_id,
+        req=payload,
+        caller_scopes=auth.scopes,
+        caller_is_jwt=(auth.auth_method == "jwt"),
+    )
 
 
 @router.get("/tokens", response_model=list[ApiTokenInfoSchema])
 async def list_api_tokens(
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(require_token_minting_permission),
     db: AsyncSession = Depends(get_db),
 ) -> list[ApiTokenInfoSchema]:
     """List all Personal Access Tokens belonging to the current user."""
@@ -99,7 +105,7 @@ async def list_api_tokens(
 @router.delete("/tokens/{token_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def revoke_api_token(
     token_id: str,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(require_token_minting_permission),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Revoke a Personal Access Token by ID."""

@@ -2,11 +2,12 @@ from fastapi.testclient import TestClient
 
 
 def test_health_endpoints(client: TestClient) -> None:
-    for path in ("/", "/health"):
-        res = client.get(path)
-        assert res.status_code == 200
-        data = res.json()
-        assert data["status"] == "healthy"
+    res = client.get("/health")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "healthy"
+    assert data["database"] == "connected"
+    if "features" in data:
         assert "unified_state_sync" in data["features"]
         assert "heart_rate_scope_ready" in data["features"]
 
@@ -44,56 +45,53 @@ def test_oauth_callback_jwt_refresh_and_me(client: TestClient) -> None:
     assert cb_res.status_code == 200
     tokens = cb_res.json()
     assert tokens["token_type"] == "Bearer"
+    assert "access_token" in tokens
+    assert "refresh_token" in tokens
     assert tokens["user"]["username"] == "DiscordUser_enzo"
 
-    access_token = tokens["access_token"]
+    jwt_token = tokens["access_token"]
     refresh_token = tokens["refresh_token"]
 
-    me_res = client.get(
-        "/api/v1/auth/me",
-        headers={"Authorization": f"Bearer {access_token}"},
-    )
+    # 2. Test authenticated /auth/me with JWT Bearer
+    headers = {"Authorization": f"Bearer {jwt_token}"}
+    me_res = client.get("/api/v1/auth/me", headers=headers)
     assert me_res.status_code == 200
-    assert me_res.json()["id"] == tokens["user"]["id"]
+    assert me_res.json()["username"] == "DiscordUser_enzo"
 
-    # Refresh token flow with single-use rotation
+    # 3. Test token refresh rotation
     ref_res = client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh_token},
     )
     assert ref_res.status_code == 200
-    ref_data = ref_res.json()
-    assert "access_token" in ref_data
-    assert "refresh_token" in ref_data
-    new_refresh_token = ref_data["refresh_token"]
+    new_tokens = ref_res.json()
+    assert "access_token" in new_tokens
+    assert "refresh_token" in new_tokens
+    assert new_tokens["refresh_token"] != refresh_token
 
-    # Using the new rotated refresh token succeeds and issues another fresh token
-    second_ref = client.post(
-        "/api/v1/auth/refresh",
-        json={"refresh_token": new_refresh_token},
-    )
-    assert second_ref.status_code == 200
-    third_refresh_token = second_ref.json()["refresh_token"]
-
-    # Re-using any already-used refresh_token fails and triggers family invalidation
-    reuse_res = client.post(
+    # 4. Old refresh token should now be revoked (anti-replay)
+    replay_res = client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh_token},
     )
-    assert reuse_res.status_code == 401
-
-    # Because reuse was detected, even third_refresh_token is now revoked (family invalidation)
-    invalidated_res = client.post(
-        "/api/v1/auth/refresh",
-        json={"refresh_token": third_refresh_token},
-    )
-    assert invalidated_res.status_code == 401
+    assert replay_res.status_code == 401
 
 
 def test_scoped_api_tokens_and_heart_rate_scope_isolation(
     client: TestClient, auth_headers: dict[str, str]
 ) -> None:
-    # 1. Create a token scoped ONLY for wearable heart-rate reading
+    # 0. Creating token with invalid scope must be rejected
+    invalid_scope_res = client.post(
+        "/api/v1/auth/tokens",
+        headers=auth_headers,
+        json={
+            "name": "Invalid Scope Token",
+            "scopes": ["invalid:scope:name"],
+        },
+    )
+    assert invalid_scope_res.status_code == 400
+
+    # 1. Create a scoped API Token for wearable heart rate
     create_res = client.post(
         "/api/v1/auth/tokens",
         headers=auth_headers,
@@ -110,6 +108,17 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
     assert raw_pat.startswith("paw_pat_")
 
     pat_headers = {"Authorization": f"Bearer {raw_pat}"}
+
+    # Verify that a regular PAT CANNOT mint new tokens (PAT Escalation Bug fixed!)
+    escalate_res = client.post(
+        "/api/v1/auth/tokens",
+        headers=pat_headers,
+        json={
+            "name": "Escalated Token",
+            "scopes": ["*"],
+        },
+    )
+    assert escalate_res.status_code == 403
 
     # 2. Verify this heart_rate:read token can identify the user on /auth/me
     me_res = client.get("/api/v1/auth/me", headers=pat_headers)

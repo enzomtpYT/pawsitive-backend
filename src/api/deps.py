@@ -24,19 +24,55 @@ class AuthContext:
     scopes: list[str]
     auth_method: Literal["jwt", "api_token"]
 
+    def has_scope(self, required_scope: str) -> bool:
+        if "*" in self.scopes:
+            return True
+        valid_scopes = SCOPE_ALIASES.get(required_scope, {required_scope})
+        return any(s in self.scopes for s in valid_scopes)
+
 
 SCOPE_ALIASES: dict[str, set[str]] = {
+    # Heart rate telemetry aliases
     "heart_rate:read": {"heart_rate:read", "data:heart_rate:read"},
     "data:heart_rate:read": {"heart_rate:read", "data:heart_rate:read"},
     "heart_rate:write": {"heart_rate:write", "data:heart_rate:write"},
     "data:heart_rate:write": {"heart_rate:write", "data:heart_rate:write"},
+    # Profile & Identity
     "profile:read": {"profile:read"},
-    "media:all": {"media:all", "sync:write", "sync:read", "entries:write"},
+    # Media permissions
+    "media:all": {
+        "media:all",
+        "media:read",
+        "media:write",
+        "sync:write",
+        "sync:read",
+        "entries:write",
+    },
+    "media:read": {"media:read", "media:all", "sync:read"},
+    "media:write": {"media:write", "media:all", "sync:write"},
+    # Backup operations
+    "backup:all": {"backup:all", "backup:read", "backup:write"},
+    "backup:read": {"backup:read", "backup:all"},
+    "backup:write": {"backup:write", "backup:all"},
+    # User settings
+    "settings:all": {"settings:all", "settings:read", "settings:write"},
+    "settings:read": {"settings:read", "settings:all"},
+    "settings:write": {"settings:write", "settings:all"},
+    # Journal & Sync operations
+    "journal:read": {"journal:read", "sync:read"},
+    "journal:write": {"journal:write", "sync:write"},
+    "sync:read": {"sync:read", "journal:read"},
+    "sync:write": {"sync:write", "journal:write"},
+    # Model Context Protocol
+    "mcp:read": {"mcp:read"},
+    "mcp:write": {"mcp:write"},
+    # Token management
+    "tokens:manage": {"tokens:manage"},
 }
 
 
 async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthContext:
-    # 1. Scoped Personal Access Token (hp_pat_...)
+    # 1. Scoped Personal Access Token (paw_pat_...)
     if raw_token.startswith(API_TOKEN_PREFIX):
         token_hash = hash_api_token(raw_token)
         stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
@@ -114,12 +150,23 @@ async def get_auth_context(
     return await authenticate_token_string(raw_token, db)
 
 
+def require_token_minting_permission(
+    auth: AuthContext = Depends(get_auth_context),
+) -> AuthContext:
+    """Ensure token creation is only allowed for interactive sessions or tokens:manage."""
+    if auth.auth_method == "jwt" or "tokens:manage" in auth.scopes or "*" in auth.scopes:
+        return auth
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Token creation requires an interactive session or 'tokens:manage' scope",
+    )
+
+
 def require_scope(
     required_scope: str,
 ) -> Callable[[AuthContext], Coroutine[Any, Any, AuthContext]]:
     async def _dependency(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
-        valid_scopes = SCOPE_ALIASES.get(required_scope, {required_scope})
-        if not any(s in auth.scopes for s in valid_scopes) and "*" not in auth.scopes:
+        if not auth.has_scope(required_scope):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Missing required token scope: '{required_scope}'",

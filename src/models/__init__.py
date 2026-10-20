@@ -1,4 +1,5 @@
 from src.models.entry import DayEntryModel, EntryPhotoModel
+from src.models.heart_rate import HeartRateSampleModel
 from src.models.taxonomy import (
     CategoryModel,
     CustomPaletteModel,
@@ -14,6 +15,7 @@ __all__ = [
     "CustomTagModel",
     "DayEntryModel",
     "EntryPhotoModel",
+    "HeartRateSampleModel",
     "OAuthAccount",
     "RefreshToken",
     "ReminderModel",

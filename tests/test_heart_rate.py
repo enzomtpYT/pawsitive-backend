@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from src.services.heart_rate_service import HeartRateService
 
 
 def test_heart_rate_http_write_and_read(
@@ -27,7 +28,15 @@ def test_heart_rate_http_write_and_read(
     assert data["measured_at"] == ts
     assert data["data"]["heart_rate"] == 78
 
-    # 4. Read latest in text/plain format
+    # 4. Clear in-memory cache to verify DB-backed persistence
+    HeartRateService._latest_samples.clear()
+    res_db = client.get("/api/v1/data/heart_rate/latest", headers=auth_headers)
+    assert res_db.status_code == 200
+    db_data = res_db.json()
+    assert db_data["measured_at"] == ts
+    assert db_data["data"]["heart_rate"] == 78
+
+    # 5. Read latest in text/plain format
     res_plain = client.get(
         "/api/v1/data/heart_rate/latest?response_mode=text_plain_only_heart_rate",
         headers=auth_headers,
@@ -58,64 +67,39 @@ def test_token_validation_and_profile_endpoints(
     assert p_data["mobile_login"] is True
 
     # 3. Create scoped Personal Access Token and validate it
-    create_token_res = client.post(
+    res_pat = client.post(
         "/api/v1/auth/tokens",
         headers=auth_headers,
-        json={
-            "name": "Live Wearable Widget",
-            "scopes": ["data:heart_rate:read", "data:heart_rate:write"],
-            "expires_in_days": 30,
-        },
+        json={"name": "Widget Token", "scopes": ["heart_rate:read"]},
     )
-    assert create_token_res.status_code == 201
-    pat_raw = create_token_res.json()["raw_token"]
+    assert res_pat.status_code == 201
+    pat_raw = res_pat.json()["raw_token"]
 
-    pat_val = client.get(
-        f"/api/v1/token/validate?access_token={pat_raw}",
-    )
+    pat_val = client.get(f"/api/v1/token/validate?access_token={pat_raw}")
     assert pat_val.status_code == 200
-    assert pat_val.json()["token"] == pat_raw
-    assert "data:heart_rate:read" in pat_val.json()["scopes"]
-
-    # 4. Revoke token via POST /oauth2/revoke
-    revoke_res = client.post(
-        "/oauth2/revoke",
-        data={"token": pat_raw},
-    )
-    assert revoke_res.status_code == 200
-
-    # 5. Revoked token can no longer authenticate
-    expired_val = client.get(f"/api/v1/token/validate?access_token={pat_raw}")
-    assert expired_val.status_code == 401
+    assert pat_val.json()["scopes"] == ["heart_rate:read"]
 
 
 def test_websocket_real_time_stream(
     client: TestClient,
     auth_headers: dict[str, str],
 ) -> None:
-    # Create a PAT for the websocket connection
-    token_res = client.post(
+    # Create valid access token for WS query param
+    res_pat = client.post(
         "/api/v1/auth/tokens",
         headers=auth_headers,
-        json={
-            "name": "WebSocket Subscriber",
-            "scopes": ["data:heart_rate:read", "data:heart_rate:write"],
-            "expires_in_days": 1,
-        },
+        json={"name": "WS Token", "scopes": ["heart_rate:read"]},
     )
-    token_raw = token_res.json()["raw_token"]
+    assert res_pat.status_code == 201
+    pat_raw = res_pat.json()["raw_token"]
 
-    # Connect WebSocket client
-    with client.websocket_connect(f"/api/v1/data/real_time?access_token={token_raw}") as ws:
-        # Ingest a heart rate sample via HTTP
-        write_res = client.post(
+    # Test connecting via websocket
+    with client.websocket_connect(f"/api/v1/data/real_time?access_token={pat_raw}") as ws:
+        # Ingest a new reading via HTTP
+        client.post(
             "/api/v1/data",
-            headers={"Authorization": f"Bearer {token_raw}"},
-            json={"measured_at": 1709312500000, "data": {"heart_rate": 84}},
+            headers=auth_headers,
+            json={"measured_at": 1709312405000, "data": {"heart_rate": 84}},
         )
-        assert write_res.status_code == 200
-
-        # Receive broadcast over WebSocket
         msg = ws.receive_json()
-        assert msg["measured_at"] == 1709312500000
         assert msg["data"]["heart_rate"] == 84

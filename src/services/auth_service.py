@@ -35,6 +35,31 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USER_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 
+VALID_API_SCOPES: set[str] = {
+    "sync:read",
+    "sync:write",
+    "heart_rate:read",
+    "heart_rate:write",
+    "journal:read",
+    "journal:write",
+    "media:read",
+    "media:write",
+    "backup:read",
+    "backup:write",
+    "settings:read",
+    "settings:write",
+    "profile:read",
+    "mcp:read",
+    "mcp:write",
+    "tokens:manage",
+    "backup:all",
+    "media:all",
+    "settings:all",
+    "data:heart_rate:read",
+    "data:heart_rate:write",
+    "*",
+}
+
 
 class AuthService:
     @staticmethod
@@ -451,7 +476,24 @@ class AuthService:
         db: AsyncSession,
         user_id: str,
         req: ApiTokenCreateRequest,
+        caller_scopes: list[str] | None = None,
+        caller_is_jwt: bool = True,
     ) -> ApiTokenCreatedResponse:
+        for s in req.scopes:
+            if s not in VALID_API_SCOPES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid scope '{s}'",
+                )
+
+        if not caller_is_jwt and caller_scopes is not None and "*" not in caller_scopes:
+            for s in req.scopes:
+                if s not in caller_scopes:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Cannot grant scope '{s}' not held by caller token",
+                    )
+
         raw_token, prefix, token_hash = generate_api_token()
         now = now_ms()
         expires_at = (

@@ -2,13 +2,16 @@ import asyncio
 from typing import Any, ClassVar
 
 from fastapi import WebSocket
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect
 
+from src.models.heart_rate import HeartRateSampleModel
 from src.schemas.heart_rate import HeartRateData, HeartRateSample
 
 
 class HeartRateService:
-    """In-memory telemetry broadcast hub and latest-reading cache."""
+    """In-memory telemetry broadcast hub, DB persistence, and latest-reading cache."""
 
     MAX_SUBSCRIBERS_PER_USER: ClassVar[int] = 10
 
@@ -28,6 +31,7 @@ class HeartRateService:
         user_id: str,
         heart_rate: int,
         measured_at: int,
+        db: AsyncSession | None = None,
     ) -> HeartRateSample | None:
         if heart_rate <= 0:
             return None
@@ -37,12 +41,44 @@ class HeartRateService:
             data=HeartRateData(heart_rate=heart_rate),
         )
         cls._latest_samples[user_id] = sample
+
+        if db is not None:
+            db_sample = HeartRateSampleModel(
+                user_id=user_id,
+                bpm=heart_rate,
+                measured_at=measured_at,
+            )
+            db.add(db_sample)
+            await db.commit()
+
         await cls.broadcast_sample(user_id, sample)
         return sample
 
     @classmethod
-    def get_latest_sample(cls, user_id: str) -> HeartRateSample | None:
-        return cls._latest_samples.get(user_id)
+    async def get_latest_sample(
+        cls, user_id: str, db: AsyncSession | None = None
+    ) -> HeartRateSample | None:
+        if user_id in cls._latest_samples:
+            return cls._latest_samples[user_id]
+
+        if db is not None:
+            stmt = (
+                select(HeartRateSampleModel)
+                .where(HeartRateSampleModel.user_id == user_id)
+                .order_by(desc(HeartRateSampleModel.measured_at))
+                .limit(1)
+            )
+            result = await db.execute(stmt)
+            latest_row = result.scalar_one_or_none()
+            if latest_row is not None:
+                cached = HeartRateSample(
+                    measured_at=latest_row.measured_at,
+                    data=HeartRateData(heart_rate=latest_row.bpm),
+                )
+                cls._latest_samples[user_id] = cached
+                return cached
+
+        return None
 
     @classmethod
     async def register_subscriber(
