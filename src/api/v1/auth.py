@@ -8,6 +8,7 @@ from src.schemas.auth import (
     ApiTokenCreatedResponse,
     ApiTokenCreateRequest,
     ApiTokenInfoSchema,
+    ApiTokenRefreshRequest,
     AuthTokenResponse,
     OAuthAuthorizeResponse,
     OAuthCallbackRequest,
@@ -108,9 +109,29 @@ async def revoke_api_token(
     auth: AuthContext = Depends(require_token_minting_permission),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Revoke a Personal Access Token by ID."""
+    """Revoke and permanently delete a Personal Access Token by ID."""
     revoked = await AuthService.revoke_user_api_token(
         db=db, user_id=auth.user_id, token_id=token_id
     )
     if not revoked:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API token not found")
+
+
+@router.post(
+    "/tokens/{token_id}/refresh",
+    response_model=ApiTokenCreatedResponse,
+)
+async def refresh_api_token(
+    token_id: str,
+    payload: ApiTokenRefreshRequest | None = None,
+    auth: AuthContext = Depends(require_token_minting_permission),
+    db: AsyncSession = Depends(get_db),
+) -> ApiTokenCreatedResponse:
+    """Refresh an API token: rolls secret token string and extends expiration."""
+    expires_in_days = payload.expires_in_days if payload else None
+    return await AuthService.refresh_user_api_token(
+        db=db,
+        user_id=auth.user_id,
+        token_id=token_id,
+        expires_in_days=expires_in_days,
+    )

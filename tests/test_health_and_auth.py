@@ -136,6 +136,7 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
         json={
             "name": "Pawsitive Android App",
             "scopes": ["sync:read", "sync:write", "backup:all"],
+            "expires_in_days": 30,
         },
     )
     assert sync_tok_res.status_code == 201
@@ -154,16 +155,56 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
     assert list_res.status_code == 200
     assert len(list_res.json()) == 2
 
-    # 6. Revoke the sync PAT and verify it immediately returns 401
-    del_res = client.delete(f"/api/v1/auth/tokens/{sync_pat_id}", headers=auth_headers)
-    assert del_res.status_code == 204
+    # 6. Refresh / Roll the sync PAT
+    refresh_res = client.post(
+        f"/api/v1/auth/tokens/{sync_pat_id}/refresh",
+        headers=auth_headers,
+        json={"expires_in_days": 60},
+    )
+    assert refresh_res.status_code == 200
+    refreshed_data = refresh_res.json()
+    new_sync_pat = refreshed_data["raw_token"]
+    assert new_sync_pat.startswith("paw_pat_")
+    assert new_sync_pat != sync_pat
+    assert refreshed_data["id"] == sync_pat_id
+    assert refreshed_data["expires_at"] is not None
 
-    revoked_pull = client.get(
+    # Old token must now be rejected (401)
+    old_pat_pull = client.get(
         "/api/v1/sync/entries/pull",
         headers={"Authorization": f"Bearer {sync_pat}"},
     )
-    assert revoked_pull.status_code == 401
+    assert old_pat_pull.status_code == 401
+
+    # New rolled token must work cleanly (200)
+    new_pat_pull = client.get(
+        "/api/v1/sync/entries/pull",
+        headers={"Authorization": f"Bearer {new_sync_pat}"},
+    )
+    assert new_pat_pull.status_code == 200
+
+    # 7. Delete the sync PAT and verify it is permanently purged
+    del_res = client.delete(f"/api/v1/auth/tokens/{sync_pat_id}", headers=auth_headers)
+    assert del_res.status_code == 204
+
+    # Deleted token returns 401
+    deleted_pull = client.get(
+        "/api/v1/sync/entries/pull",
+        headers={"Authorization": f"Bearer {new_sync_pat}"},
+    )
+    assert deleted_pull.status_code == 401
+
+    # Verify list now only contains 1 token (hard deleted from list)
+    list_after_del = client.get("/api/v1/auth/tokens", headers=auth_headers)
+    assert list_after_del.status_code == 200
+    assert len(list_after_del.json()) == 1
+    assert list_after_del.json()[0]["id"] == token_id
 
     # Clean up first token
     del_res_2 = client.delete(f"/api/v1/auth/tokens/{token_id}", headers=auth_headers)
     assert del_res_2.status_code == 204
+
+    # List is now empty
+    list_empty = client.get("/api/v1/auth/tokens", headers=auth_headers)
+    assert list_empty.status_code == 200
+    assert len(list_empty.json()) == 0

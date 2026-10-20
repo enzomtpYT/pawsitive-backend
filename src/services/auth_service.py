@@ -340,12 +340,12 @@ class AuthService:
             user = (await db.execute(email_stmt)).scalar_one_or_none()
 
         if user is None:
-            user = User(
-                email=email,
-                username=username,
-                avatar_url=avatar_url,
-                created_at=now,
-                updated_at=now,
+            user = User(\
+                email=email,\
+                username=username,\
+                avatar_url=avatar_url,\
+                created_at=now,\
+                updated_at=now,\
             )
             db.add(user)
             await db.flush()
@@ -528,7 +528,9 @@ class AuthService:
     @staticmethod
     async def list_user_api_tokens(db: AsyncSession, user_id: str) -> list[ApiTokenInfoSchema]:
         stmt = (
-            select(ApiToken).where(ApiToken.user_id == user_id).order_by(ApiToken.created_at.desc())
+            select(ApiToken)
+            .where(ApiToken.user_id == user_id, ApiToken.is_revoked.is_(False))
+            .order_by(ApiToken.created_at.desc())
         )
         rows = (await db.execute(stmt)).scalars().all()
         return [ApiTokenInfoSchema.model_validate(r) for r in rows]
@@ -539,6 +541,56 @@ class AuthService:
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         if token_row is None:
             return False
-        token_row.is_revoked = True
+        await db.delete(token_row)
         await db.commit()
         return True
+
+    @staticmethod
+    async def refresh_user_api_token(
+        db: AsyncSession,
+        user_id: str,
+        token_id: str,
+        expires_in_days: int | None = None,
+    ) -> ApiTokenCreatedResponse:
+        stmt = select(ApiToken).where(
+            ApiToken.id == token_id,
+            ApiToken.user_id == user_id,
+            ApiToken.is_revoked.is_(False),
+        )
+        token_row = (await db.execute(stmt)).scalar_one_or_none()
+        if token_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="API token not found",
+            )
+
+        raw_token, prefix, token_hash = generate_api_token()
+        now = now_ms()
+        if expires_in_days is not None:
+            expires_at = now + (expires_in_days * 86400 * 1000)
+        elif token_row.expires_at is not None and token_row.created_at is not None:
+            prev_duration = max(token_row.expires_at - token_row.created_at, 86400 * 1000)
+            expires_at = now + prev_duration
+        else:
+            expires_at = now + (30 * 86400 * 1000)
+
+        token_row.token_prefix = prefix
+        token_row.token_hash = token_hash
+        token_row.expires_at = expires_at
+        token_row.last_used_at = None
+        token_row.created_at = now
+
+        await db.commit()
+        await db.refresh(token_row)
+
+        return ApiTokenCreatedResponse(
+            id=token_row.id,
+            name=token_row.name,
+            token_prefix=token_row.token_prefix,
+            scopes=token_row.scopes,
+            last_used_at=token_row.last_used_at,
+            expires_at=token_row.expires_at,
+            is_revoked=token_row.is_revoked,
+            created_at=token_row.created_at,
+            raw_token=raw_token,
+        )

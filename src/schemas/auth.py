@@ -48,6 +48,10 @@ class ApiTokenCreateRequest(BaseModel):
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
 
+class ApiTokenRefreshRequest(BaseModel):
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
 class ApiTokenInfoSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
