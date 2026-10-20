@@ -45,6 +45,10 @@ class DayEntryModel(Base):
     # Server-side write time, used as the delta-pull cursor (`?since=`)
     synced_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # E2EE: when True, every journal field above is a server-side placeholder and the
+    # real content lives (client-encrypted, server-opaque) in `payload`.
+    is_encrypted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    payload: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class EntryPhotoModel(Base):

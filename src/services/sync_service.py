@@ -29,6 +29,7 @@ from src.schemas.taxonomy import (
     ReminderSchema,
     UserSettingsSchema,
 )
+from src.services.e2ee_service import E2eeService
 
 # Pull cursors are rewound by this window so rows committed by a concurrent push
 # (whose `synced_at` was stamped just before the pull started) are never skipped.
@@ -47,6 +48,8 @@ ENTRY_FIELDS = (
     "images",
     "updated_at",
     "is_deleted",
+    "is_encrypted",
+    "payload",
 )
 CATEGORY_FIELDS = ("name", "type", "unit", "sort_order", "updated_at", "is_deleted")
 TAG_FIELDS = ("category_id", "name", "updated_at", "is_deleted")
@@ -321,15 +324,28 @@ class SyncService:
         user_id: str,
         items: list[DayEntrySchema],
         stamp: int,
+        vault_enabled: bool | None = None,
     ) -> list[str]:
         """LWW upsert for day entries, deduplicated by calendar date.
 
         Two devices logging the same day offline generate different entry IDs. The
         server keeps a single row per (user, date); clients adopt the server's ID for
         that date on their next pull (they match incoming rows by id OR date).
+
+        E2EE policy: while the user's vault is enabled, incoming rows that claim to
+        be plaintext are silently dropped (never stored, never cached). Legacy
+        clients pushing plaintext receive an accepted response so their sync cursor
+        marks the batch delivered, but the encrypted server rows stay untouched.
+        This is what makes journal encryption server-side-sticky.
         """
+        if vault_enabled is None:
+            vault_enabled = await E2eeService.is_enabled(db, user_id)
+
         synced_ids: list[str] = []
         for item in items:
+            if vault_enabled and not item.is_encrypted:
+                synced_ids.append(item.id)
+                continue
             existing = await db.get(DayEntryModel, (item.id, user_id))
             if existing is None:
                 by_date = select(DayEntryModel).where(

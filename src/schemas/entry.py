@@ -67,14 +67,19 @@ JsonHabitsDict = Annotated[dict[str, float], BeforeValidator(_parse_json_habits)
 
 
 class DayEntrySchema(BaseModel):
-    """Compatible with both REST JSON payloads and Pawsitive's SQLite DayEntry.toMap()."""
+    """Compatible with both REST JSON payloads and Pawsitive's SQLite DayEntry.toMap().
+
+    E2EE-aware entries carry the real journal content only inside `payload`
+    (AES-GCM ciphertext, prefixed `pawenc1:`); every plaintext field then holds a
+    fixed server-side placeholder (score=1, empty lists) so nothing leaks.
+    """
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True, extra="ignore")
 
     id: str
     user_id: str | None = None
     date: str = Field(..., pattern=r"^\d{4}-\d{1,2}-\d{1,2}$")
-    score: int = Field(..., ge=1, le=5)
+    score: int = Field(default=1, ge=1, le=5)
     scores: JsonIntList = Field(default_factory=list)
     palette_id: str = "classic"
     notes: str | None = None
@@ -85,11 +90,31 @@ class DayEntrySchema(BaseModel):
     created_at: int = Field(default_factory=now_ms)
     updated_at: int = Field(default_factory=now_ms)
     is_deleted: CoercedBool = False
+    is_encrypted: bool = False
+    payload: str | None = None
 
     @model_validator(mode="after")
     def ensure_scores_not_empty(self) -> "DayEntrySchema":
         if not self.scores:
             self.scores = [self.score]
+        return self
+
+    @model_validator(mode="after")
+    def enforce_encrypted_shape(self) -> "DayEntrySchema":
+        if self.is_encrypted:
+            # Never let plaintext sneak past alongside an encrypted payload.
+            self.score = 1
+            self.scores = [1]
+            self.palette_id = "classic"
+            self.notes = None
+            self.tags = []
+            self.emotions = []
+            self.habits = {}
+            self.images = []
+            if not self.payload:
+                raise ValueError("Encrypted entries must carry a `payload` blob")
+        else:
+            self.payload = None
         return self
 
 

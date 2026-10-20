@@ -1,3 +1,4 @@
+from src.models.e2ee import E2eeSlotModel
 from src.models.entry import DayEntryModel, EntryPhotoModel
 from src.models.heart_rate import HeartRateSampleModel
 from src.models.taxonomy import (
@@ -14,6 +15,7 @@ __all__ = [
     "CustomPaletteModel",
     "CustomTagModel",
     "DayEntryModel",
+    "E2eeSlotModel",
     "EntryPhotoModel",
     "HeartRateSampleModel",
     "OAuthAccount",

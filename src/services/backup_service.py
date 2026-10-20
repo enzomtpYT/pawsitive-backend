@@ -169,6 +169,20 @@ class BackupService:
             if entry.emotions:
                 tags_list.append({"type": "Emotions", "entries": entry.emotions})
 
+            if entry.is_encrypted:
+                # E2EE entries cannot be represented in the legacy plaintext export;
+                # ship their ciphertext blob through so an E2EE-aware client can
+                # decrypt it on restore, and mark them clearly.
+                export_list.append(
+                    {
+                        "date": format_export_date(entry.date),
+                        "type": "MOOD",
+                        "is_encrypted": True,
+                        "payload": entry.payload or "",
+                    }
+                )
+                continue
+
             export_habits: dict[str, float] = {}
             for k, val in (entry.habits or {}).items():
                 resolved_name = cat_id_to_name.get(k.strip(), k.strip())
@@ -268,6 +282,24 @@ class BackupService:
             if not raw_date:
                 continue
             iso_date = normalize_to_iso_date(raw_date)
+
+            # E2EE-aware legacy exports carry opaque ciphertext payloads; re-ship them
+            # verbatim (real plaintext fields are never reconstructed server-side).
+            if item.get("is_encrypted") is True:
+                payload_val = item.get("payload")
+                if isinstance(payload_val, str) and payload_val:
+                    entries_to_upsert.append(
+                        DayEntrySchema(
+                            id=str(uuid.uuid4()),
+                            user_id=user_id,
+                            date=iso_date,
+                            is_encrypted=True,
+                            payload=payload_val,
+                            updated_at=now,
+                            is_deleted=False,
+                        )
+                    )
+                continue
 
             raw_scores = item.get("scores")
             scores: list[int] = []
