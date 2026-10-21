@@ -2,10 +2,9 @@ import asyncio
 from logging.config import fileConfig
 from typing import Any
 
+import src.models  # noqa: F401
 from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
-
-import src.models  # noqa: F401
 from src.core.config import get_settings
 from src.core.database import Base
 

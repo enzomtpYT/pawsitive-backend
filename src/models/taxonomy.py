@@ -77,9 +77,7 @@ class ReminderModel(Base):
     )
     hour: Mapped[int] = mapped_column(Integer, nullable=False)
     minute: Mapped[int] = mapped_column(Integer, nullable=False)
-    message: Mapped[str] = mapped_column(
-        Text, default="How was your day today?", nullable=False
-    )
+    message: Mapped[str] = mapped_column(Text, default="How was your day today?", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     synced_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)

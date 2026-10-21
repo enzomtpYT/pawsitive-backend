@@ -6,17 +6,17 @@ Create Date: 2026-10-20 17:45:00.000000
 
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = "001_baseline_schema"
-down_revision: Union[str, Sequence[str], None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
@@ -139,9 +139,7 @@ def upgrade() -> None:
         sa.Column("synced_at", sa.BigInteger(), nullable=False),
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
     )
-    op.create_index(
-        "ix_categories_user_synced", "categories", ["user_id", "synced_at"]
-    )
+    op.create_index("ix_categories_user_synced", "categories", ["user_id", "synced_at"])
 
     # 7. custom_tags
     op.create_table(
@@ -160,12 +158,8 @@ def upgrade() -> None:
         sa.Column("synced_at", sa.BigInteger(), nullable=False),
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
     )
-    op.create_index(
-        "ix_custom_tags_user_synced", "custom_tags", ["user_id", "synced_at"]
-    )
-    op.create_index(
-        "ix_custom_tags_user_category", "custom_tags", ["user_id", "category_id"]
-    )
+    op.create_index("ix_custom_tags_user_synced", "custom_tags", ["user_id", "synced_at"])
+    op.create_index("ix_custom_tags_user_category", "custom_tags", ["user_id", "category_id"])
 
     # 8. custom_palettes
     op.create_table(
@@ -188,9 +182,7 @@ def upgrade() -> None:
         sa.Column("synced_at", sa.BigInteger(), nullable=False),
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
     )
-    op.create_index(
-        "ix_custom_palettes_user_synced", "custom_palettes", ["user_id", "synced_at"]
-    )
+    op.create_index("ix_custom_palettes_user_synced", "custom_palettes", ["user_id", "synced_at"])
 
     # 9. reminders
     op.create_table(
@@ -215,9 +207,7 @@ def upgrade() -> None:
         sa.Column("synced_at", sa.BigInteger(), nullable=False),
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
     )
-    op.create_index(
-        "ix_reminders_user_synced", "reminders", ["user_id", "synced_at"]
-    )
+    op.create_index("ix_reminders_user_synced", "reminders", ["user_id", "synced_at"])
 
     # 10. day_entries
     op.create_table(
@@ -269,9 +259,7 @@ def upgrade() -> None:
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
         sa.UniqueConstraint("user_id", "date", name="uq_day_entries_user_date"),
     )
-    op.create_index(
-        "ix_day_entries_user_synced", "day_entries", ["user_id", "synced_at"]
-    )
+    op.create_index("ix_day_entries_user_synced", "day_entries", ["user_id", "synced_at"])
 
     # 11. entry_photos
     op.create_table(
@@ -293,12 +281,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("is_deleted", sa.Boolean(), default=False, nullable=False),
     )
-    op.create_index(
-        "ix_entry_photos_user_sha256", "entry_photos", ["user_id", "sha256"]
-    )
-    op.create_index(
-        "ix_entry_photos_user_entry", "entry_photos", ["user_id", "entry_id"]
-    )
+    op.create_index("ix_entry_photos_user_sha256", "entry_photos", ["user_id", "sha256"])
+    op.create_index("ix_entry_photos_user_entry", "entry_photos", ["user_id", "entry_id"])
 
     # 12. heart_rate_samples
     op.create_table(
@@ -314,9 +298,7 @@ def upgrade() -> None:
         sa.Column("measured_at", sa.BigInteger(), nullable=False),
         sa.Column("created_at", sa.BigInteger(), nullable=False),
     )
-    op.create_index(
-        "ix_heart_rate_samples_user_id", "heart_rate_samples", ["user_id"]
-    )
+    op.create_index("ix_heart_rate_samples_user_id", "heart_rate_samples", ["user_id"])
     op.create_index(
         "ix_heart_rate_samples_user_measured",
         "heart_rate_samples",

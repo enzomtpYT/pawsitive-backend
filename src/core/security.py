@@ -60,9 +60,7 @@ def create_refresh_token(
 ) -> tuple[str, str, int]:
     settings = get_settings()
     expire_days = (
-        expires_delta_days
-        if expires_delta_days is not None
-        else settings.refresh_token_expire_days
+        expires_delta_days if expires_delta_days is not None else settings.refresh_token_expire_days
     )
     jti = uuid.uuid4().hex
     now_sec = int(time.time())

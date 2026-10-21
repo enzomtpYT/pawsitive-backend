@@ -343,12 +343,12 @@ class AuthService:
             user = (await db.execute(email_stmt)).scalar_one_or_none()
 
         if user is None:
-            user = User(\
-                email=email,\
-                username=username,\
-                avatar_url=avatar_url,\
-                created_at=now,\
-                updated_at=now,\
+            user = User(
+                email=email,
+                username=username,
+                avatar_url=avatar_url,
+                created_at=now,
+                updated_at=now,
             )
             db.add(user)
             await db.flush()

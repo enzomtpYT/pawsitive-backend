@@ -254,10 +254,16 @@ def test_encrypted_entries_survive_backup_round_trip(
     assert res.json()["imported_entries"] >= 1
 
 
-def test_e2ee_slots_accessible_with_scoped_sync_token(client: TestClient, auth_headers: dict[str, str]) -> None:
+def test_e2ee_slots_accessible_with_scoped_sync_token(
+    client: TestClient, auth_headers: dict[str, str]
+) -> None:
     mint_res = client.post(
         "/api/v1/auth/tokens",
-        json={"name": "Phone Sync Token", "scopes": ["sync:read", "sync:write"], "expires_in_days": 30},
+        json={
+            "name": "Phone Sync Token",
+            "scopes": ["sync:read", "sync:write"],
+            "expires_in_days": 30,
+        },
         headers=auth_headers,
     )
     assert mint_res.status_code == 201

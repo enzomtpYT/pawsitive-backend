@@ -50,7 +50,11 @@ class E2eeService:
             ):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail="An encrypted vault already exists for this account. Unlock or link with your existing passphrase. To wipe and replace your vault, pass force_reset=true.",
+                    detail=(
+                        "An encrypted vault already exists for this account. Unlock or link "
+                        "with your existing passphrase. To wipe and replace your vault, "
+                        "pass force_reset=true."
+                    ),
                 )
             if existing is None:
                 db.add(
