@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # Application
     app_name: str = "Pawsitive Backend"
     app_version: str = "1.0.0"
+    protocol_version: int = 1
+    min_client_version: str = "1.0.0"
     environment: Literal["development", "production", "testing"] = "development"
     cors_origins: list[str] = ["*"]
     static_dir: str = "/app/static"

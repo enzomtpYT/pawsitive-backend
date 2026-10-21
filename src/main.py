@@ -73,6 +73,8 @@ def create_app() -> FastAPI:
             "status": "healthy" if db_status == "connected" else "degraded",
             "database": db_status,
             "version": settings.app_version,
+            "protocol_version": settings.protocol_version,
+            "min_client_version": settings.min_client_version,
             "storage_backend": settings.storage_backend,
             "features": [
                 "oauth2_discord_google",
