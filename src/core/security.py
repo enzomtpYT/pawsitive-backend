@@ -24,6 +24,11 @@ DEFAULT_SCOPES = [
     "profile:read",
     "e2ee:read",
     "e2ee:write",
+    "telemetry:write",
+    "telemetry:read",
+    "diary:read",
+    "diary:sync",
+    "backup:export",
 ]
 
 

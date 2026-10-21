@@ -36,6 +36,14 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USER_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 
 VALID_API_SCOPES: set[str] = {
+    # 5 Consolidated Intent-Based Scopes
+    "telemetry:write",
+    "telemetry:read",
+    "diary:read",
+    "diary:sync",
+    "backup:export",
+    "*",
+    # Legacy & Granular Scopes for Backwards Compatibility
     "sync:read",
     "sync:write",
     "heart_rate:read",
@@ -52,15 +60,12 @@ VALID_API_SCOPES: set[str] = {
     "e2ee:write",
     "e2ee:all",
     "profile:read",
-    "mcp:read",
-    "mcp:write",
     "tokens:manage",
     "backup:all",
     "media:all",
     "settings:all",
     "data:heart_rate:read",
     "data:heart_rate:write",
-    "*",
 }
 
 

@@ -150,3 +150,62 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
         headers={"Authorization": f"Bearer {sync_pat}"},
     )
     assert ok_pull.status_code == 200
+
+def test_consolidated_intent_based_scopes(
+    client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    # 1. telemetry:write token can push heart rate, but cannot read diary
+    res_telem = client.post(
+        "/api/v1/auth/tokens",
+        headers=auth_headers,
+        json={"name": "Smartwatch Ingest", "scopes": ["telemetry:write"]},
+    )
+    assert res_telem.status_code == 201
+    pat_telem = res_telem.json()["raw_token"]
+    h_telem = {"Authorization": f"Bearer {pat_telem}"}
+
+    hr_res = client.post(
+        "/api/v1/data",
+        headers=h_telem,
+        json={"data": {"heart_rate": 72.0}, "measured_at": 1700000000000},
+    )
+    assert hr_res.status_code in (200, 201)
+
+    denied_diary = client.get("/api/v1/sync/entries/pull", headers=h_telem)
+    assert denied_diary.status_code == 403
+
+    # 2. diary:sync token can pull diary and access e2ee slots
+    res_sync = client.post(
+        "/api/v1/auth/tokens",
+        headers=auth_headers,
+        json={"name": "Mobile Companion", "scopes": ["diary:sync"]},
+    )
+    assert res_sync.status_code == 201
+    pat_sync = res_sync.json()["raw_token"]
+    h_sync = {"Authorization": f"Bearer {pat_sync}"}
+
+    sync_pull = client.get("/api/v1/sync/entries/pull", headers=h_sync)
+    assert sync_pull.status_code == 200
+
+    e2ee_get = client.get("/api/v1/e2ee/slots", headers=h_sync)
+    assert e2ee_get.status_code == 200
+
+    # 3. diary:read token can pull entries, but cannot push
+    res_read = client.post(
+        "/api/v1/auth/tokens",
+        headers=auth_headers,
+        json={"name": "Read Only Dashboard", "scopes": ["diary:read"]},
+    )
+    assert res_read.status_code == 201
+    pat_read = res_read.json()["raw_token"]
+    h_read = {"Authorization": f"Bearer {pat_read}"}
+
+    ok_read = client.get("/api/v1/sync/entries/pull", headers=h_read)
+    assert ok_read.status_code == 200
+
+    denied_push = client.post(
+        "/api/v1/sync/entries/push",
+        headers=h_read,
+        json={"entries": []},
+    )
+    assert denied_push.status_code == 403

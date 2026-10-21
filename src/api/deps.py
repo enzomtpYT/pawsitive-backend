@@ -32,42 +32,37 @@ class AuthContext:
 
 
 SCOPE_ALIASES: dict[str, set[str]] = {
-    # Heart rate telemetry aliases
-    "heart_rate:read": {"heart_rate:read", "data:heart_rate:read"},
-    "data:heart_rate:read": {"heart_rate:read", "data:heart_rate:read"},
-    "heart_rate:write": {"heart_rate:write", "data:heart_rate:write"},
-    "data:heart_rate:write": {"heart_rate:write", "data:heart_rate:write"},
-    # Profile & Identity
-    "profile:read": {"profile:read"},
-    # Media permissions
-    "media:all": {
-        "media:all",
-        "media:read",
-        "media:write",
-        "sync:write",
-        "sync:read",
-        "entries:write",
-    },
-    "media:read": {"media:read", "media:all", "sync:read"},
-    "media:write": {"media:write", "media:all", "sync:write"},
-    # Backup operations
-    "backup:all": {"backup:all", "backup:read", "backup:write"},
-    "backup:read": {"backup:read", "backup:all"},
-    "backup:write": {"backup:write", "backup:all"},
-    # User settings
-    "settings:all": {"settings:all", "settings:read", "settings:write", "sync:write"},
-    "settings:read": {"settings:read", "settings:all", "sync:read", "sync:write"},
-    "settings:write": {"settings:write", "settings:all", "sync:write"},
-    # End-to-End Encryption Vault permissions
-    "e2ee:all": {
-        "e2ee:all",
-        "e2ee:read",
-        "e2ee:write",
-        "settings:all",
-        "settings:write",
-        "sync:write",
-    },
+    # Wearable Telemetry & Heart rate
+    "telemetry:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
+    "telemetry:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
+    "data:heart_rate:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
+    "heart_rate:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
+    "data:heart_rate:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
+    "heart_rate:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
+
+    # Diary & Journal Sync
+    "diary:sync": {"diary:sync", "sync:write"},
+    "diary:read": {"diary:read", "diary:sync", "sync:read", "sync:write"},
+    "sync:read": {"diary:sync", "diary:read", "sync:read", "sync:write", "journal:read", "journal:write"},
+    "sync:write": {"diary:sync", "sync:write", "journal:write"},
+    "journal:read": {"diary:sync", "diary:read", "journal:read", "sync:read", "sync:write"},
+    "journal:write": {"diary:sync", "journal:write", "sync:write"},
+
+    # Media Permissions
+    "media:all": {"diary:sync", "media:all", "media:write", "sync:write"},
+    "media:read": {"diary:sync", "diary:read", "media:read", "media:all", "sync:read", "sync:write"},
+    "media:write": {"diary:sync", "media:write", "media:all", "sync:write"},
+
+    # User Settings & Taxonomy
+    "settings:all": {"diary:sync", "settings:all", "settings:write", "sync:write"},
+    "settings:read": {"diary:sync", "diary:read", "settings:read", "settings:all", "sync:read", "sync:write"},
+    "settings:write": {"diary:sync", "settings:write", "settings:all", "sync:write"},
+
+    # End-to-End Encryption Vault
+    "e2ee:all": {"diary:sync", "e2ee:all", "e2ee:read", "e2ee:write", "settings:all", "settings:write", "sync:write"},
     "e2ee:read": {
+        "diary:sync",
+        "diary:read",
         "e2ee:read",
         "e2ee:write",
         "e2ee:all",
@@ -77,21 +72,17 @@ SCOPE_ALIASES: dict[str, set[str]] = {
         "sync:read",
         "sync:write",
     },
-    "e2ee:write": {
-        "e2ee:write",
-        "e2ee:all",
-        "settings:write",
-        "settings:all",
-        "sync:write",
-    },
-    # Journal & Sync operations
-    "journal:read": {"journal:read", "sync:read"},
-    "journal:write": {"journal:write", "sync:write"},
-    "sync:read": {"sync:read", "journal:read"},
-    "sync:write": {"sync:write", "journal:write"},
-    # Model Context Protocol
-    "mcp:read": {"mcp:read"},
-    "mcp:write": {"mcp:write"},
+    "e2ee:write": {"diary:sync", "e2ee:write", "e2ee:all", "settings:write", "settings:all", "sync:write"},
+
+    # Backup & Export
+    "backup:export": {"backup:export", "backup:read", "backup:all", "diary:sync"},
+    "backup:all": {"backup:export", "backup:all", "backup:read", "backup:write"},
+    "backup:read": {"backup:export", "backup:read", "backup:all"},
+    "backup:write": {"backup:write", "backup:all"},
+
+    # Profile & Identity
+    "profile:read": {"profile:read", "diary:sync", "diary:read", "sync:read", "sync:write"},
+
     # Token management
     "tokens:manage": {"tokens:manage"},
 }
