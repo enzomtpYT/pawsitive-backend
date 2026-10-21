@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,11 +23,14 @@ async def get_registry(
 @router.put("/slots", response_model=E2eeRegistryResponse)
 async def put_registry(
     payload: E2eeRegistryRequest,
+    force_reset: bool = Query(default=False),
     auth: AuthContext = Depends(require_scope("e2ee:write")),
     db: AsyncSession = Depends(get_db),
 ) -> E2eeRegistryResponse:
     """Upsert wrapped-key slots. Values are stored verbatim; only clients can decrypt."""
-    return await E2eeService.write_registry(db=db, user_id=auth.user_id, payload=payload)
+    return await E2eeService.write_registry(
+        db=db, user_id=auth.user_id, payload=payload, force_reset=force_reset
+    )
 
 
 @router.delete("/slots/{slot}", response_model=E2eeRegistryResponse)

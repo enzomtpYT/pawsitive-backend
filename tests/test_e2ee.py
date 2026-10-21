@@ -33,9 +33,17 @@ def test_e2ee_registry_slots_crud(client: TestClient, auth_headers: dict[str, st
     slots = {(s["slot"], s["wrap_type"]) for s in res.json()["slots"]}
     assert slots == {("phrase", "passphrase"), ("device:abc-123", "device")}
 
-    # Update an existing slot value (upsert semantics)
-    res = client.put(
+    # Overwriting phrase slot without force_reset returns 409 Conflict
+    conflict_res = client.put(
         "/api/v1/e2ee/slots",
+        json={"slots": [{"slot": "phrase", "wrap_type": "passphrase", "data": {"rotated": True}}]},
+        headers=auth_headers,
+    )
+    assert conflict_res.status_code == 409
+
+    # With force_reset=true, overwriting phrase slot succeeds
+    res = client.put(
+        "/api/v1/e2ee/slots?force_reset=true",
         json={"slots": [{"slot": "phrase", "wrap_type": "passphrase", "data": {"rotated": True}}]},
         headers=auth_headers,
     )

@@ -1,3 +1,4 @@
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,10 +35,23 @@ class E2eeService:
         db: AsyncSession,
         user_id: str,
         payload: E2eeRegistryRequest,
+        force_reset: bool = False,
     ) -> E2eeRegistryResponse:
         stamp = now_ms()
         for item in payload.slots:
             existing = await db.get(E2eeSlotModel, (user_id, item.slot))
+            # Protect against accidentally overwriting an existing master vault passphrase slot
+            if (
+                item.slot == "phrase"
+                and item.wrap_type == "passphrase"
+                and existing is not None
+                and not force_reset
+                and existing.data != item.data
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An encrypted vault already exists for this account. Unlock or link with your existing passphrase. To wipe and replace your vault, pass force_reset=true.",
+                )
             if existing is None:
                 db.add(
                     E2eeSlotModel(
