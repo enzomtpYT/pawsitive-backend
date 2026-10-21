@@ -64,8 +64,16 @@ VALID_API_SCOPES: set[str] = {
     "backup:all",
     "media:all",
     "settings:all",
+    "telemetry:all",
     "data:heart_rate:read",
     "data:heart_rate:write",
+    "data:battery_level:read",
+    "data:battery_level:write",
+    "data:statistics:read",
+    "data:ingestion_pause:read",
+    "data:ingestion_pause:write",
+    "widgets:read",
+    "widgets:update",
 }
 
 
@@ -151,7 +159,8 @@ class AuthService:
         settings = get_settings()
 
         # In development/testing environments, allow deterministic mock exchange for fixtures
-        if code.startswith("mock_code_") and settings.environment != "production":
+        is_test_auth = settings.allow_mock_auth or settings.environment == "testing"
+        if code.startswith("mock_code_") and is_test_auth:
             suffix = code.removeprefix("mock_code_") or "default"
             return {
                 "id": f"{provider}_{suffix}",

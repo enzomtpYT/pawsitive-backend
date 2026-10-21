@@ -1,6 +1,6 @@
 from src.models.e2ee import E2eeSlotModel
 from src.models.entry import DayEntryModel, EntryPhotoModel
-from src.models.heart_rate import HeartRateSampleModel
+from src.models.heart_rate import HeartRateSampleModel, TelemetryWidgetModel
 from src.models.taxonomy import (
     CategoryModel,
     CustomPaletteModel,
@@ -21,6 +21,7 @@ __all__ = [
     "OAuthAccount",
     "RefreshToken",
     "ReminderModel",
+    "TelemetryWidgetModel",
     "User",
     "UserSettings",
 ]

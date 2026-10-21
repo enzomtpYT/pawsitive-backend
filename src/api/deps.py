@@ -33,56 +33,178 @@ class AuthContext:
 
 SCOPE_ALIASES: dict[str, set[str]] = {
     # Wearable Telemetry & Heart rate
-    "telemetry:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
-    "telemetry:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
-    "data:heart_rate:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
-    "heart_rate:write": {"telemetry:write", "heart_rate:write", "data:heart_rate:write", "telemetry:all"},
-    "data:heart_rate:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
-    "heart_rate:read": {"telemetry:read", "heart_rate:read", "data:heart_rate:read", "telemetry:all"},
-
+    "telemetry:write": {
+        "telemetry:write",
+        "heart_rate:write",
+        "data:heart_rate:write",
+        "data:battery_level:write",
+        "data:ingestion_pause:write",
+        "telemetry:all",
+    },
+    "telemetry:read": {
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "data:battery_level:read",
+        "data:statistics:read",
+        "data:ingestion_pause:read",
+        "telemetry:all",
+    },
+    "data:heart_rate:write": {
+        "telemetry:write",
+        "heart_rate:write",
+        "data:heart_rate:write",
+        "telemetry:all",
+    },
+    "heart_rate:write": {
+        "telemetry:write",
+        "heart_rate:write",
+        "data:heart_rate:write",
+        "telemetry:all",
+    },
+    "data:heart_rate:read": {
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "telemetry:all",
+    },
+    "heart_rate:read": {
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "telemetry:all",
+    },
+    "data:battery_level:read": {
+        "data:battery_level:read",
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "telemetry:all",
+    },
+    "data:battery_level:write": {
+        "data:battery_level:write",
+        "telemetry:write",
+        "heart_rate:write",
+        "data:heart_rate:write",
+        "telemetry:all",
+    },
+    "data:statistics:read": {
+        "data:statistics:read",
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "diary:read",
+        "diary:sync",
+        "telemetry:all",
+    },
+    "data:ingestion_pause:read": {
+        "data:ingestion_pause:read",
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "telemetry:all",
+    },
+    "data:ingestion_pause:write": {
+        "data:ingestion_pause:write",
+        "telemetry:write",
+        "heart_rate:write",
+        "data:heart_rate:write",
+        "telemetry:all",
+    },
+    # Broadcast Widgets
+    "widgets:read": {
+        "widgets:read",
+        "widgets:update",
+        "telemetry:read",
+        "telemetry:write",
+        "settings:read",
+        "settings:all",
+        "diary:read",
+        "diary:sync",
+    },
+    "widgets:update": {
+        "widgets:update",
+        "settings:write",
+        "settings:all",
+        "diary:sync",
+    },
     # Diary & Journal Sync
     "diary:sync": {"diary:sync", "sync:write"},
     "diary:read": {"diary:read", "diary:sync", "sync:read", "sync:write"},
-    "sync:read": {"diary:sync", "diary:read", "sync:read", "sync:write", "journal:read", "journal:write"},
+    "sync:read": {
+        "diary:sync",
+        "diary:read",
+        "sync:read",
+        "sync:write",
+        "journal:read",
+        "journal:write",
+    },
     "sync:write": {"diary:sync", "sync:write", "journal:write"},
     "journal:read": {"diary:sync", "diary:read", "journal:read", "sync:read", "sync:write"},
     "journal:write": {"diary:sync", "journal:write", "sync:write"},
-
     # Media Permissions
     "media:all": {"diary:sync", "media:all", "media:write", "sync:write"},
-    "media:read": {"diary:sync", "diary:read", "media:read", "media:all", "sync:read", "sync:write"},
+    "media:read": {
+        "diary:sync",
+        "diary:read",
+        "media:read",
+        "media:all",
+        "sync:read",
+        "sync:write",
+    },
     "media:write": {"diary:sync", "media:write", "media:all", "sync:write"},
-
     # User Settings & Taxonomy
     "settings:all": {"diary:sync", "settings:all", "settings:write", "sync:write"},
-    "settings:read": {"diary:sync", "diary:read", "settings:read", "settings:all", "sync:read", "sync:write"},
+    "settings:read": {
+        "diary:sync",
+        "diary:read",
+        "settings:read",
+        "settings:all",
+        "sync:read",
+        "sync:write",
+    },
     "settings:write": {"diary:sync", "settings:write", "settings:all", "sync:write"},
-
     # End-to-End Encryption Vault
-    "e2ee:all": {"diary:sync", "e2ee:all", "e2ee:read", "e2ee:write", "settings:all", "settings:write", "sync:write"},
+    "e2ee:all": {
+        "diary:sync",
+        "e2ee:all",
+        "e2ee:read",
+        "e2ee:write",
+        "settings:all",
+        "settings:write",
+        "sync:write",
+    },
     "e2ee:read": {
         "diary:sync",
         "diary:read",
         "e2ee:read",
         "e2ee:write",
         "e2ee:all",
-        "settings:read",
-        "settings:write",
-        "settings:all",
         "sync:read",
         "sync:write",
     },
-    "e2ee:write": {"diary:sync", "e2ee:write", "e2ee:all", "settings:write", "settings:all", "sync:write"},
-
+    "e2ee:write": {
+        "diary:sync",
+        "e2ee:write",
+        "e2ee:all",
+        "sync:write",
+    },
     # Backup & Export
     "backup:export": {"backup:export", "backup:read", "backup:all", "diary:sync"},
-    "backup:all": {"backup:export", "backup:all", "backup:read", "backup:write"},
+    "backup:all": {"backup:all"},
     "backup:read": {"backup:export", "backup:read", "backup:all"},
     "backup:write": {"backup:write", "backup:all"},
-
     # Profile & Identity
-    "profile:read": {"profile:read", "diary:sync", "diary:read", "sync:read", "sync:write"},
-
+    "profile:read": {
+        "profile:read",
+        "telemetry:read",
+        "heart_rate:read",
+        "data:heart_rate:read",
+        "diary:sync",
+        "diary:read",
+        "sync:read",
+        "sync:write",
+    },
     # Token management
     "tokens:manage": {"tokens:manage"},
 }

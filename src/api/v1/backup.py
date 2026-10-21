@@ -69,6 +69,13 @@ async def import_backup_file(
 ) -> BackupImportSummary:
     """Upload a PAWSITIVE-BACKUP-*.json or v2 backup file via multipart form-data."""
     settings = get_settings()
+    if file.size and file.size > settings.max_backup_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                f"Backup file exceeds maximum allowed size ({settings.max_backup_size_bytes} bytes)"
+            ),
+        )
     raw_bytes = await file.read()
     if len(raw_bytes) > settings.max_backup_size_bytes:
         max_size = settings.max_backup_size_bytes

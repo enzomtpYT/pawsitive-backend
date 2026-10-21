@@ -7,12 +7,14 @@ def test_health_endpoints(client: TestClient) -> None:
     data = res.json()
     assert data["status"] == "healthy"
     assert data["database"] == "connected"
-    assert data["version"] == "1.0.0"
+    assert data["version"] == "1.2.0"
     assert data["protocol_version"] == 1
     assert data["min_client_version"] == "1.0.0"
     if "features" in data:
         assert "unified_state_sync" in data["features"]
         assert "heart_rate_scope_ready" in data["features"]
+        assert "telemetry_websocket_v2" in data["features"]
+        assert "broadcast_widgets" in data["features"]
 
 
 def test_oauth_authorize_urls(client: TestClient) -> None:
@@ -151,9 +153,8 @@ def test_scoped_api_tokens_and_heart_rate_scope_isolation(
     )
     assert ok_pull.status_code == 200
 
-def test_consolidated_intent_based_scopes(
-    client: TestClient, auth_headers: dict[str, str]
-) -> None:
+
+def test_consolidated_intent_based_scopes(client: TestClient, auth_headers: dict[str, str]) -> None:
     # 1. telemetry:write token can push heart rate, but cannot read diary
     res_telem = client.post(
         "/api/v1/auth/tokens",

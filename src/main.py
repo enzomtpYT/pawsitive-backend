@@ -43,9 +43,7 @@ def create_app() -> FastAPI:
 
     # In production, wildcard CORS origins must not reflect credentials
     allow_credentials = True
-    if settings.environment == "production" and (
-        "*" in settings.cors_origins or settings.cors_origins == ["*"]
-    ):
+    if "*" in settings.cors_origins or settings.cors_origins == ["*"]:
         allow_credentials = False
 
     application.add_middleware(
@@ -65,8 +63,8 @@ def create_app() -> FastAPI:
             engine = get_engine()
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
-        except Exception as e:
-            db_status = f"unhealthy: {e}"
+        except Exception:
+            db_status = "unavailable"
 
         return {
             "service": settings.app_name,
@@ -78,6 +76,7 @@ def create_app() -> FastAPI:
             "storage_backend": settings.storage_backend,
             "features": [
                 "oauth2_discord_google",
+                "oauth2_authorization_server",
                 "scoped_api_tokens",
                 "entry_sync",
                 "unified_state_sync",
@@ -85,14 +84,26 @@ def create_app() -> FastAPI:
                 "media_storage_deduplicated",
                 "lww_conflict_resolution",
                 "heart_rate_scope_ready",
+                "telemetry_websocket_v2",
+                "broadcast_widgets",
             ],
         }
 
     application.include_router(api_v1_router)
 
-    from src.api.v1.heart_rate import revoke_oauth_token
+    from src.api.v1.heart_rate import (
+        oauth2_authorize_endpoint,
+        oauth2_token_endpoint,
+        revoke_oauth_token,
+        stream_real_time_v2,
+    )
 
+    application.get("/oauth2/authorize", response_model=None, tags=["Auth"])(
+        oauth2_authorize_endpoint
+    )
+    application.post("/oauth2/token", status_code=200, tags=["Auth"])(oauth2_token_endpoint)
     application.post("/oauth2/revoke", status_code=200, tags=["Auth"])(revoke_oauth_token)
+    application.websocket("/api/v2/data/real_time")(stream_real_time_v2)
 
     static_path = Path(settings.static_dir)
     if not static_path.exists():

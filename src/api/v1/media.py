@@ -12,6 +12,7 @@ from fastapi import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import AuthContext, require_scope
+from src.core.config import get_settings
 from src.core.database import get_db
 from src.schemas.entry import EntryPhotoSchema
 from src.services.storage_service import PhotoStorageService
@@ -31,6 +32,12 @@ async def upload_entry_photo(
     db: AsyncSession = Depends(get_db),
 ) -> EntryPhotoSchema:
     """Upload a photo memory (with SHA-256 deduplication and pluggable Local/S3 storage)."""
+    settings = get_settings()
+    if file.size and file.size > settings.max_upload_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded photo exceeds maximum size ({settings.max_upload_size_bytes} bytes)",
+        )
     content = await file.read()
     filename = file.filename or "photo.jpg"
     raw_content_type = (file.content_type or "").lower().strip()

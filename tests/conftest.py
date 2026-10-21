@@ -1,3 +1,8 @@
+import os
+
+os.environ["ENVIRONMENT"] = "testing"
+os.environ["ALLOW_MOCK_AUTH"] = "true"
+
 from collections.abc import AsyncGenerator
 from pathlib import Path
 

@@ -1,6 +1,6 @@
 [project]
 name = "pawsitive-backend"
-version = "1.0.0"
+version = "1.2.0"
 description = "Local-First cloud synchronization, full backup, media storage, and OAuth2 backend for Pawsitive"
 readme = "README.md"
 requires-python = ">=3.12"

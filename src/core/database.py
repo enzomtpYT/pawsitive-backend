@@ -1,8 +1,9 @@
 from collections.abc import AsyncGenerator
 from typing import Any, ClassVar
 
-from sqlalchemy import JSON
+from sqlalchemy import JSON, inspect, text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -87,10 +88,21 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+def _ensure_column_migrations(sync_conn: Connection) -> None:
+    inspector = inspect(sync_conn)
+    if "heart_rate_samples" in inspector.get_table_names():
+        cols = {c["name"] for c in inspector.get_columns("heart_rate_samples")}
+        if "battery_percent" not in cols:
+            sync_conn.execute(
+                text("ALTER TABLE heart_rate_samples ADD COLUMN battery_percent INTEGER")
+            )
+
+
 async def init_db() -> None:
-    """Initialize all v1 tables cleanly on startup."""
+    """Initialize all tables and run lightweight schema migrations on startup."""
     import src.models  # noqa: F401 - ensure all models are registered on Base.metadata
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_column_migrations)

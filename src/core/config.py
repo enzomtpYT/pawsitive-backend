@@ -15,12 +15,14 @@ class Settings(BaseSettings):
 
     # Application
     app_name: str = "Pawsitive Backend"
-    app_version: str = "1.0.0"
+    app_version: str = "1.2.0"
     protocol_version: int = 1
     min_client_version: str = "1.0.0"
     environment: Literal["development", "production", "testing"] = "development"
     cors_origins: list[str] = ["*"]
     static_dir: str = "/app/static"
+    hyperate_key: str = ""
+    allow_mock_auth: bool = False
 
     # Database (PostgreSQL in Docker/prod, SQLite async fallback for local dev/tests)
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/pawsitive"
@@ -38,7 +40,12 @@ class Settings(BaseSettings):
     def validate_production_security(self) -> "Settings":
         if self.environment == "production":
             default_secret = "change-me-in-production-to-a-64-char-random-secret-key"
-            if self.jwt_secret_key == default_secret or len(self.jwt_secret_key) < 32:
+            placeholder_secret = "replace-with-a-secure-random-64-character-hex-string"
+            if (
+                self.jwt_secret_key in (default_secret, placeholder_secret)
+                or self.jwt_secret_key.startswith("dev-secret-key")
+                or len(self.jwt_secret_key) < 32
+            ):
                 raise ValueError(
                     "CRITICAL SECURITY: In production, JWT_SECRET_KEY must be configured with a "
                     "secure random string of at least 32 characters."
