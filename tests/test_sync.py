@@ -225,3 +225,54 @@ def test_sync_status_endpoint(client: TestClient, auth_headers: dict[str, str]) 
     no_changes_res = client.get(f"/api/v1/sync/status?since={future_ts}", headers=auth_headers)
     assert no_changes_res.status_code == 200
     assert no_changes_res.json()["has_changes"] is False
+
+
+def test_duplicate_tag_deletion_does_not_delete_canonical_tag(
+    client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    # 1. User creates canonical tag "Work" with id "tag-canonical-work"
+    push_1 = client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers,
+        json={
+            "custom_tags": [
+                {
+                    "id": "tag-canonical-work",
+                    "category_id": "cat_activities",
+                    "name": "Work",
+                    "created_at": 1000,
+                    "updated_at": 1000,
+                    "is_deleted": False,
+                }
+            ]
+        },
+    )
+    assert push_1.status_code == 200
+
+    # 2. Client had a local duplicate "tag-duplicate-work" with same name but different ID,
+    # and tries to delete that duplicate.
+    push_del_dup = client.post(
+        "/api/v1/sync/push",
+        headers=auth_headers,
+        json={
+            "custom_tags": [
+                {
+                    "id": "tag-duplicate-work",
+                    "category_id": "cat_activities",
+                    "name": "Work",
+                    "created_at": 2000,
+                    "updated_at": 2000,
+                    "is_deleted": True,
+                }
+            ]
+        },
+    )
+    assert push_del_dup.status_code == 200
+
+    # 3. Pull all tags from server: canonical tag MUST still exist and NOT be deleted!
+    pull_res = client.get("/api/v1/sync/pull?since=0", headers=auth_headers)
+    assert pull_res.status_code == 200
+    tags = pull_res.json()["custom_tags"]
+    work_tags = [t for t in tags if t["name"].strip().lower() == "work" and not t["is_deleted"]]
+    assert len(work_tags) == 1
+    assert work_tags[0]["id"] == "tag-canonical-work"

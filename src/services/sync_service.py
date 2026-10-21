@@ -391,6 +391,9 @@ class SyncService:
                 existing = (await db.execute(by_name)).scalars().first()
 
             if existing is None:
+                if item.is_deleted:
+                    synced_ids.append(item.id)
+                    continue
                 row = CustomTagModel(
                     id=item.id,
                     user_id=user_id,
@@ -402,6 +405,11 @@ class SyncService:
                 db.add(row)
                 await db.flush()
             else:
+                # If existing was matched ONLY by name (different ID) and item is deleted:
+                # Do NOT delete existing! item was a client duplicate with a different ID.
+                if existing.id != item.id and item.is_deleted:
+                    synced_ids.append(item.id)
+                    continue
                 _apply_lww(existing, item, TAG_FIELDS, stamp)
             synced_ids.append(item.id)
         await db.flush()
