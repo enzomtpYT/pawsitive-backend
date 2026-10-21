@@ -24,9 +24,16 @@ Under NO circumstances may an AI agent introduce or suggest any of the following
    - All secrets must load from environment variables via `src.core.config.Settings`.
    - Mock OAuth code exchanges (`mock_code_*`) are strictly forbidden in production (`settings.environment == "production"`).
 3. **Scope-Enforced Authorization**:
-   - Every protected API route must enforce granular scopes via `Depends(require_scope("..."))`.
+   - Every protected API route must enforce scopes via `Depends(require_scope("..."))`.
    - Personal Access Tokens (`paw_pat_...`) must be cryptographically hashed (SHA-256) before storing in the database.
-   - Enforce scopes: `sync:read`, `sync:write`, `backup:all`, `media:all`, `settings:all`, `e2ee:read`, `e2ee:write`, `e2ee:all`, `heart_rate:read`, `heart_rate:write`, `heart_rate:all`.
+   - **5 Primary Intent-Based Scopes**:
+     - `telemetry:write`: Wearable biometric ingestion (`/api/v1/data`). Cannot access diary or E2EE slots.
+     - `telemetry:read`: Wearable biometric queries (`/api/v1/data/heart_rate/latest`, WebSocket stream).
+     - `diary:read`: Read-only access to entries, tags, photos, and E2EE key slots.
+     - `diary:sync`: Full sync for entries, taxonomy, photos, settings, and E2EE key slots.
+     - `backup:export`: Export encrypted account backups (`/api/v1/backup/export`).
+     - `*`: Full administrative account access (including creating/revoking tokens).
+   - **Backwards Compatibility**: Transparent `SCOPE_ALIASES` in `src/api/deps.py` maps legacy granular scopes to endpoints so existing tokens continue to function.
 4. **Data Isolation**:
    - Every database query in services must filter strictly by authenticated `user_id`. Never allow cross-tenant data leakage.
 
@@ -49,6 +56,9 @@ The backend serves as a deterministic cloud replica for local-first clients (And
 - **Zero-Knowledge E2EE Key Slots**:
   - Store opaque wrapped DEK blobs in `e2ee_slots`. The server never possesses user passphrases or unencrypted DEKs.
   - Attempting to overwrite an existing passphrase slot without `force_reset=true` returns `409 Conflict`.
+- **Protocol Versioning & Client Compatibility Invariant**:
+  - `GET /health` must return `version` (SemVer), integer `protocol_version`, and `min_client_version`.
+  - Bumping `protocol_version` or `min_client_version` is reserved for breaking changes to ensure older mobile and web clients show upgrade prompts instead of corrupting sync state.
 - **Dialect-Aware Storage**:
   - Use `JSONVariant = JSON().with_variant(JSONB(), "postgresql")` in `src.core.database` to ensure native high-performance binary `JSONB` in PostgreSQL (production) while transparently supporting standard JSON in SQLite (local dev & testing).
 

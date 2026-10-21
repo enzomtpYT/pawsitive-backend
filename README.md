@@ -101,7 +101,14 @@ graph TD
 - **VoidAuth OIDC**: Integrated self-hosted VoidAuth with PKCE (`S256`) and backend token exchange.
 - **Social OAuth2**: Built-in Discord and Google OAuth2 login flows.
 - **Scoped Personal Access Tokens**: Tokens begin with `paw_pat_` with 12-char random prefix and SHA-256 database hashing.
-- **Wearable Telemetry Ready**: Architecture and scopes pre-configured for real-time heart rate read/write streaming integrations (`ws://<host>/api/v1/data/real_time`).
+- **5 Intent-Based Scopes**:
+  - `telemetry:write`: Ingest live wearable heart rate & sensor data (Smartwatches, Gadgetbridge, BLE daemons). Zero diary access.
+  - `telemetry:read`: Read live & historical heart rate data (Watchfaces, external dashboards).
+  - `diary:read`: Read-only access to entries, mood tags, photos, and E2EE key slots.
+  - `diary:sync`: Full two-way sync for entries, photos, taxonomy, settings, and E2EE key slots (Mobile and companion apps).
+  - `backup:export`: Export complete encrypted account backup archives (Automated NAS/cron scripts).
+  - `*`: Full administrative account access (including creating/revoking tokens).
+- **Backwards Compatibility**: Transparent `SCOPE_ALIASES` mapping ensures legacy granular tokens (`sync:read`, `sync:write`, `heart_rate:read`, `heart_rate:write`, `backup:all`, etc.) continue functioning without modification.
 
 ---
 
@@ -183,6 +190,21 @@ Backend/
 ---
 
 ## 5. API Protocol & Endpoints
+
+### System & Health Contract
+- `GET /health` – System health and protocol versioning handshake:
+  ```json
+  {
+    "service": "Pawsitive Backend",
+    "status": "healthy",
+    "database": "connected",
+    "version": "1.0.0",
+    "protocol_version": 1,
+    "min_client_version": "1.0.0",
+    "storage_backend": "local",
+    "features": ["oauth2_discord_google", "scoped_api_tokens", "entry_sync", "unified_state_sync", "cloud_backup_v2_and_legacy", "media_storage_deduplicated", "lww_conflict_resolution", "heart_rate_scope_ready"]
+  }
+  ```
 
 ### Authentication & Tokens
 - `GET /api/v1/auth/oauth/{provider}/authorize` – Get OAuth2/OIDC authorization URL with PKCE
