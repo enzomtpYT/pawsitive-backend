@@ -8,7 +8,7 @@
 [![Tooling](https://img.shields.io/badge/Tooling-uv%20%2B%20Ruff%20%2B%20Ty%20%2B%20Vulture-2E7D32)](https://docs.astral.sh/uv/)
 [![License](https://img.shields.io/badge/License-Proprietary-red)]()
 
-> High-performance, asynchronous FastAPI backend coordinating local-first cloud synchronization, dual-format backup/restore, deduplicated media storage, and scoped OAuth2 / Personal Access Token authentication for **Pawsitive** (Mobile & Web) and wearable heart-rate telemetry integrations.
+> High-performance, asynchronous FastAPI backend coordinating local-first cloud synchronization, Zero-Knowledge End-to-End Encryption (E2EE) key slot management, dual-format backup/restore, deduplicated media storage, and scoped OAuth2 / Personal Access Token authentication for **Pawsitive** (Mobile & Web) and wearable heart-rate telemetry integrations.
 
 ---
 
@@ -41,22 +41,26 @@ graph TD
         SyncSvc["Sync Engine (LWW Delta Conflict Resolution)"]
         BackupSvc["Backup Service (v2 Snapshot & Legacy Formatter)"]
         StorageSvc["Photo Storage Driver (Local FS / S3 + SHA-256)"]
+        E2EESvc["E2EE Slot Service (Zero-Knowledge DEK Escrow)"]
+        HRSvc["Heart Rate Service (Timeseries & Real-Time Stream)"]
     end
 
     subgraph Storage ["Persistent Data Layer"]
-        Postgres[("PostgreSQL 16 (JSONB)")]
+        Postgres[("PostgreSQL 17 (JSONB)")]
         MediaStore[("Media Store (Local Volume / S3 Bucket)")]
         OIDC["VoidAuth Identity Provider"]
     end
 
-    App -->|Push / Pull Delta| Router
-    Web -->|Push / Pull Delta| Router
-    Wearable -.->|Scoped Token Stream| Router
+    App -->|"Push / Pull Delta"| Router
+    Web -->|"Push / Pull Delta"| Router
+    Wearable -.->|"Scoped Token Stream"| Router
 
     Router --> AuthSvc
     Router --> SyncSvc
     Router --> BackupSvc
     Router --> StorageSvc
+    Router --> E2EESvc
+    Router --> HRSvc
 
     AuthSvc -.-> OIDC
     AuthSvc --> Postgres
@@ -64,11 +68,14 @@ graph TD
     BackupSvc --> Postgres
     StorageSvc --> Postgres
     StorageSvc --> MediaStore
+    E2EESvc --> Postgres
+    HRSvc --> Postgres
 ```
 
 1. **Local-First Single Source of Truth**: Clients run offline-first against local storage (SQLite on Android, IndexedDB on Web). The backend acts as a reliable synchronization hub.
 2. **Deterministic Last-Write-Wins (LWW)**: Clients and server resolve concurrent modifications deterministically using millisecond UTC timestamps (`updated_at`).
-3. **Dialect-Aware Storage**: Seamlessly switches between PostgreSQL `JSONB` in production and standard SQLite JSON in local testing environments.
+3. **Zero-Knowledge Key Slots**: Server stores opaque wrapped keys and ciphertext without ever having access to the user's plaintext password, passphrase, or journal entries.
+4. **Dialect-Aware Storage**: Seamlessly switches between PostgreSQL `JSONB` in production and standard SQLite JSON in local testing environments.
 
 ---
 
@@ -78,6 +85,10 @@ graph TD
 - **Unified Sync**: `POST /api/v1/sync/push` and `GET /api/v1/sync/pull?since={ms}` synchronizes DayEntries, Categories, Custom Tags, Custom Mood Palettes, Daily Reminders, and User Settings in a single atomic batch.
 - **Mobile Entry Sync**: Dedicated `POST /api/v1/sync/entries/push` and `GET /api/v1/sync/entries/pull` maintaining backward compatibility with mobile clients.
 
+### 🔐 Zero-Knowledge End-to-End Encryption (E2EE) Slots
+- **Key Wrapping Slots**: `GET /api/v1/e2ee/slots`, `PUT /api/v1/e2ee/slots`, and `DELETE /api/v1/e2ee/slots/{slot_id}` manage passphrase recovery keys (`phrase`) and enrolled device keys (`device:<uuid>`).
+- **Overwrite Safety**: Attempting to overwrite an existing passphrase slot without `force_reset=true` returns `409 Conflict`, preventing accidental loss of historical encryption keys.
+
 ### 📦 Dual-Format Cloud Backup & Restore
 - **Export**: `GET /api/v1/backup/export?format=v2` (complete structured snapshot) or `?format=legacy` (standard JSON mood-tracker array).
 - **Import**: `POST /api/v1/backup/import` automatically detects file schemas, converts formats, creates missing taxonomy tags, and preserves historical data without duplicates.
@@ -86,10 +97,11 @@ graph TD
 - **SHA-256 Deduplication**: Every uploaded photo is hashed with SHA-256. Identical files are stored once, reducing disk usage.
 - **Pluggable Backends**: Switch between local Docker storage (`STORAGE_BACKEND=local`) and S3-compatible cloud storage (`STORAGE_BACKEND=s3` for MinIO, AWS S3, Cloudflare R2).
 
-### 🔑 Authentication & Scoped API Tokens
+### 🔑 Authentication & Scoped API Tokens (`paw_pat_...`)
 - **VoidAuth OIDC**: Integrated self-hosted VoidAuth with PKCE (`S256`) and backend token exchange.
 - **Social OAuth2**: Built-in Discord and Google OAuth2 login flows.
-- **Wearable Telemetry Ready**: Architecture and scopes pre-configured for real-time heart rate read/write streaming integrations.
+- **Scoped Personal Access Tokens**: Tokens begin with `paw_pat_` with 12-char random prefix and SHA-256 database hashing.
+- **Wearable Telemetry Ready**: Architecture and scopes pre-configured for real-time heart rate read/write streaming integrations (`ws://<host>/api/v1/data/real_time`).
 
 ---
 
@@ -103,6 +115,8 @@ Backend/
 │   │   └── v1/                      # Versioned routers
 │   │       ├── auth.py              # Login, OAuth callback, JWT refresh, PAT CRUD
 │   │       ├── backup.py            # Dual-format import & export
+│   │       ├── e2ee.py              # Zero-knowledge key slot escrow & conflict resolution
+│   │       ├── heart_rate.py        # Real-time WebSocket stream & batch telemetry
 │   │       ├── media.py             # Photo upload, download, metadata & deletion
 │   │       ├── router.py            # Main v1 router assembly
 │   │       ├── settings.py          # Palettes, categories, tags, reminders & settings
@@ -112,25 +126,33 @@ Backend/
 │   │   ├── database.py              # Async SQLAlchemy engine & session factory
 │   │   └── security.py              # JWT generation, token hashing & clock utilities
 │   ├── models/                      # SQLAlchemy ORM declarative models
+│   │   ├── e2ee.py                  # E2EESlot
 │   │   ├── entry.py                 # DayEntry, PhotoMetadata
+│   │   ├── heart_rate.py            # HeartRateSample
 │   │   ├── taxonomy.py              # Category, CustomTag, CustomPalette, Reminder
 │   │   └── user.py                  # User, OAuthIdentity, ApiToken, UserSettings
 │   ├── schemas/                     # Pydantic validation & response contracts
 │   │   ├── auth.py                  # Token requests, responses & scopes
 │   │   ├── backup.py                # Backup snapshot structures
+│   │   ├── e2ee.py                  # Slot requests, responses & conflict models
 │   │   ├── entry.py                 # DayEntry payload models
+│   │   ├── heart_rate.py            # Heart rate stream frames & batch schemas
 │   │   ├── sync.py                  # Push/Pull batch sync models
 │   │   └── taxonomy.py              # Category & settings models
 │   ├── services/                    # Core business logic & storage drivers
 │   │   ├── auth_service.py          # OAuth2 providers, JWT management & token hashing
 │   │   ├── backup_service.py        # Import/export format detection & conversion
+│   │   ├── e2ee_service.py          # Slot management & overwrite conflict resolution
+│   │   ├── heart_rate_service.py    # Time-series ingestion & WebSocket broadcast
 │   │   ├── storage_service.py       # Pluggable Local/S3 storage backend
 │   │   └── sync_service.py          # LWW sync persistence engine
-│   └── main.py                      # FastAPI app entry point & CORS configuration
-├── tests/                           # Async test suite (Pytest + aiosqlite)
+│   └── main.py                      # FastAPI app entry point, static Web SPA mount & CORS
+├── tests/                           # Async test suite (Pytest + aiosqlite, 20 test cases)
 │   ├── conftest.py                  # Test fixtures & test clients
 │   ├── test_backup.py               # Import & export tests
+│   ├── test_e2ee.py                 # Key slots, conflict handling & recovery tests
 │   ├── test_health_and_auth.py      # OAuth2, JWT & scoped token tests
+│   ├── test_heart_rate.py           # Heart rate stream & telemetry tests
 │   ├── test_media.py                # Photo deduplication & S3 driver tests
 │   └── test_sync.py                 # LWW conflict resolution tests
 ├── pyproject.toml                   # Project dependencies & quality tool settings
@@ -145,10 +167,12 @@ Backend/
 
 | Table | Description | Key Attributes |
 | :--- | :--- | :--- |
-| `users` | User accounts | `id` (UUID), `email`, `username`, `is_active`, `created_at` |
+| `users` | User accounts | `id` (UUID), `email`, `username`, `is_active`, `is_e2ee_enabled`, `created_at` |
 | `oauth_identities` | Linked OAuth providers | `user_id`, `provider` (`voidauth`/`discord`/`google`), `provider_user_id` |
 | `api_tokens` | Scoped Personal Access Tokens | `token_hash` (SHA-256), `scopes` (JSONB), `last_used_at` |
+| `e2ee_slots` | Zero-knowledge key slots | `id` (UUID), `user_id`, `slot_type` (`phrase`/`device`), `wrapped_dek`, `salt`, `iterations`, `device_id` |
 | `day_entries` | Daily habit & mood records | `id` (UUID), `date`, `score`, `scores` (JSONB), `notes`, `tags`, `habits` (JSONB), `is_synced`, `is_deleted` |
+| `heart_rate_samples` | Biometric telemetry | `id`, `user_id`, `heart_rate`, `rr_intervals_ms`, `steps`, `spo2`, `battery`, `measured_at` |
 | `categories` | Tag & habit taxonomies | `id`, `name`, `type` (`tag`/`counter`/`duration`), `unit`, `is_default` |
 | `custom_tags` | Specific item chips | `id`, `category_id`, `name`, `is_custom` |
 | `custom_palettes` | User-crafted color themes | `id`, `name`, `colors` (5-color ARGB list), `is_custom` |
@@ -165,15 +189,26 @@ Backend/
 - `POST /api/v1/auth/oauth/{provider}/callback` – Exchange authorization code for JWT access & refresh tokens
 - `POST /api/v1/auth/refresh` – Refresh expired JWT access tokens
 - `GET /api/v1/auth/me` – Retrieve authenticated user profile
-- `POST /api/v1/auth/tokens` – Generate a new Scoped Personal Access Token (`hp_pat_...`)
+- `POST /api/v1/auth/tokens` – Generate a new Scoped Personal Access Token (`paw_pat_...`)
 - `GET /api/v1/auth/tokens` – List active tokens for the user
 - `DELETE /api/v1/auth/tokens/{token_id}` – Revoke a personal access token
+- `GET /api/v1/token/validate` – Fast validation of access tokens and scopes
+
+### Zero-Knowledge E2EE Slots
+- `GET /api/v1/e2ee/slots` – Fetch active wrapped key slots for the user
+- `PUT /api/v1/e2ee/slots` – Register or update a wrapped DEK slot (returns `409 Conflict` on phrase collision unless `force_reset=true`)
+- `DELETE /api/v1/e2ee/slots/{slot_id}` – Revoke an enrolled device slot
 
 ### Synchronization (LWW Engine)
 - `POST /api/v1/sync/push` – Batch upsert entities (entries, categories, tags, palettes, reminders, settings)
 - `GET /api/v1/sync/pull?since={timestamp}` – Pull delta modifications since epoch ms
 - `POST /api/v1/sync/entries/push` – Mobile-optimized entry push
 - `GET /api/v1/sync/entries/pull?since={timestamp}` – Mobile-optimized entry pull
+
+### Biometrics & Telemetry
+- `WS /api/v1/data/real_time?access_token={token}` – Continuous biometrics WebSocket stream
+- `POST /api/v1/data` – Ingest batch wearable biometric samples
+- `GET /api/v1/data/heart_rate/latest` – Retrieve latest heart rate and biometric reading
 
 ### Backup & Media
 - `GET /api/v1/backup/export?format={v2|legacy}` – Download complete cloud backup snapshot
@@ -200,7 +235,7 @@ uv run ruff check src tests          # Linter (with RUF and T20 print bans)
 uv run ruff format --check src tests # Code formatter
 uv run ty check src tests            # Static typechecker
 uv run vulture src tests             # Dead code analysis
-uv run pytest -v                     # Unit & integration tests
+uv run pytest -v                     # Unit & integration tests (20 tests)
 
 # 3. Start local development server with hot reload
 uv run poe dev
@@ -219,92 +254,14 @@ A production-ready `docker-compose.yml` is included coordinating the complete Pa
 ### Quick Start
 
 ```bash
-# 1. Copy example environment configuration
-cp .env.example .env
-
-# 2. Build and launch the full stack in background
 docker compose up -d --build
-
-# 3. Access the services
-# - Web Dashboard & API: http://localhost:8080
-# - Direct Backend Port:  http://localhost:8000
-# - MinIO Web Console:    http://localhost:9001
 ```
-
-### Pre-Existing Host Reverse Proxy Integration (Host Nginx / Traefik / Caddy)
-
-If you are already running your own reverse proxy on the host machine (e.g. host Nginx handling SSL on port 80/443), you have two straightforward integration choices:
-
-#### Option A: Route to the Stack Gateway (Recommended)
-Forward your public domain to the stack's gateway port (`8080` by default):
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name health.example.com;
-
-    # SSL certificates...
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-
-        # WebSocket support (essential for real-time telemetry streaming)
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        client_max_body_size 50M;
-        proxy_read_timeout 86400s;
-        proxy_send_timeout 86400s;
-    }
-}
-```
-
-#### Option B: Direct Route to Backend Container
-If you prefer not running the stack's `gateway` container, you can route directly to the backend port (`8000`):
-
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:8000;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    client_max_body_size 50M;
-    proxy_read_timeout 86400s;
-    proxy_send_timeout 86400s;
-}
-```
-
-### Real-Time Wearable Telemetry & Overlay Compatibility
-
-The backend and gateway natively provide silent wire-protocol compatibility with streaming wearables, broadcast widgets, and OBS overlays:
-- **Streaming WebSocket**: `ws://<host>/api/v1/data/real_time?access_token=<token>`
-- **Latest Heart Rate**: `GET /api/v1/data/heart_rate/latest`
-- **Telemetry Batch Ingestion**: `POST /api/v1/data`
-- **Token Validation**: `GET /api/v1/token/validate`
-- **OAuth2 Revocation**: `POST /oauth2/revoke`
-
-### Standalone Frontend Dockerfile
-
-For scenarios where the Web Dashboard must be hosted on an isolated static CDN or separate container cluster, [`Frontend/Dockerfile`](file:///d:/enzomtp/Desktop/Code/Applis/HealthPlatform/Frontend/Dockerfile) provides an independent multi-stage Node 22 + Nginx Alpine build.
 
 ---
 
 ## 8. Security & Privacy Guarantees
 
-1. **Zero External Surveillance**: No analytics, telemetry beacons, or third-party phone-home tracking.
-2. **Encrypted Token Hashes**: Scoped Personal Access Tokens are stored only as SHA-256 hashes in the database.
-3. **Tenant Isolation**: Every database interaction enforces strict filtering by the authenticated user's ID.
-4. **Data Sovereignty**: Complete dual-format export capability ensures users can take all their historical health and habit data at any time.
-
----
-
-*Part of the [HealthPlatform](https://github.com/enzomtpYT/pawsitive) open health ecosystem.*
+1. **Zero Third-Party Telemetry**: No phone-home beacons or tracking SDKs.
+2. **Zero-Knowledge Encryption**: Plaintext data is never visible to backend services when E2EE is enabled.
+3. **Cryptographic Tokens**: Personal Access Tokens are stored strictly as SHA-256 hashes with granular scope validation.
+4. **Tenant Isolation**: Every database query strictly filters on the authenticated user's ID.
