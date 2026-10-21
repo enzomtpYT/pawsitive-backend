@@ -244,3 +244,25 @@ def test_encrypted_entries_survive_backup_round_trip(
     res = client.post("/api/v1/backup/import", headers=auth_headers, json=legacy)
     assert res.status_code == 200
     assert res.json()["imported_entries"] >= 1
+
+
+def test_e2ee_slots_accessible_with_scoped_sync_token(client: TestClient, auth_headers: dict[str, str]) -> None:
+    mint_res = client.post(
+        "/api/v1/auth/tokens",
+        json={"name": "Phone Sync Token", "scopes": ["sync:read", "sync:write"], "expires_in_days": 30},
+        headers=auth_headers,
+    )
+    assert mint_res.status_code == 201
+    pat_token = mint_res.json()["raw_token"]
+    pat_headers = {"Authorization": f"Bearer {pat_token}"}
+
+    get_res = client.get("/api/v1/e2ee/slots", headers=pat_headers)
+    assert get_res.status_code == 200
+
+    put_res = client.put(
+        "/api/v1/e2ee/slots",
+        json={"slots": [{"slot": "phrase", "wrap_type": "passphrase", "data": {"k": "test"}}]},
+        headers=pat_headers,
+    )
+    assert put_res.status_code == 200
+    assert any(s["slot"] == "phrase" for s in put_res.json()["slots"])

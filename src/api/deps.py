@@ -55,9 +55,35 @@ SCOPE_ALIASES: dict[str, set[str]] = {
     "backup:read": {"backup:read", "backup:all"},
     "backup:write": {"backup:write", "backup:all"},
     # User settings
-    "settings:all": {"settings:all", "settings:read", "settings:write"},
-    "settings:read": {"settings:read", "settings:all"},
-    "settings:write": {"settings:write", "settings:all"},
+    "settings:all": {"settings:all", "settings:read", "settings:write", "sync:write"},
+    "settings:read": {"settings:read", "settings:all", "sync:read", "sync:write"},
+    "settings:write": {"settings:write", "settings:all", "sync:write"},
+    # End-to-End Encryption Vault permissions
+    "e2ee:all": {
+        "e2ee:all",
+        "e2ee:read",
+        "e2ee:write",
+        "settings:all",
+        "settings:write",
+        "sync:write",
+    },
+    "e2ee:read": {
+        "e2ee:read",
+        "e2ee:write",
+        "e2ee:all",
+        "settings:read",
+        "settings:write",
+        "settings:all",
+        "sync:read",
+        "sync:write",
+    },
+    "e2ee:write": {
+        "e2ee:write",
+        "e2ee:all",
+        "settings:write",
+        "settings:all",
+        "sync:write",
+    },
     # Journal & Sync operations
     "journal:read": {"journal:read", "sync:read"},
     "journal:write": {"journal:write", "sync:write"},

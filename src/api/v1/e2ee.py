@@ -13,7 +13,7 @@ router = APIRouter(prefix="/e2ee", tags=["End-to-End Encryption Vault Registry"]
 
 @router.get("/slots", response_model=E2eeRegistryResponse)
 async def get_registry(
-    auth: AuthContext = Depends(require_scope("settings:read")),
+    auth: AuthContext = Depends(require_scope("e2ee:read")),
     db: AsyncSession = Depends(get_db),
 ) -> E2eeRegistryResponse:
     """Return every vault slot for the authenticated user (all opaque ciphertext)."""
@@ -23,7 +23,7 @@ async def get_registry(
 @router.put("/slots", response_model=E2eeRegistryResponse)
 async def put_registry(
     payload: E2eeRegistryRequest,
-    auth: AuthContext = Depends(require_scope("settings:write")),
+    auth: AuthContext = Depends(require_scope("e2ee:write")),
     db: AsyncSession = Depends(get_db),
 ) -> E2eeRegistryResponse:
     """Upsert wrapped-key slots. Values are stored verbatim; only clients can decrypt."""
@@ -33,7 +33,7 @@ async def put_registry(
 @router.delete("/slots/{slot}", response_model=E2eeRegistryResponse)
 async def delete_slot(
     slot: str,
-    auth: AuthContext = Depends(require_scope("settings:write")),
+    auth: AuthContext = Depends(require_scope("e2ee:write")),
     db: AsyncSession = Depends(get_db),
 ) -> E2eeRegistryResponse:
     """Remove one vault slot (device unenrolment or full vault teardown)."""
