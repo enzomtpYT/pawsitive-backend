@@ -25,7 +25,7 @@ class CategorySchema(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: str
-    name: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(..., min_length=1, max_length=4096)
     type: Literal["tags", "counter", "duration"] = "tags"
     unit: str | None = None
     sort_order: int = 0
@@ -38,7 +38,7 @@ class CustomTagSchema(BaseModel):
 
     id: str
     category_id: str
-    name: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(..., min_length=1, max_length=4096)
     created_at: int = Field(default_factory=now_ms)
     updated_at: int = Field(default_factory=now_ms)
     is_deleted: CoercedBool = False
@@ -48,7 +48,7 @@ class CustomPaletteSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: str
-    name: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(..., min_length=1, max_length=4096)
     colors: list[int] = Field(..., min_length=5, max_length=5)
     is_custom: CoercedBool = Field(
         default=True,
@@ -64,7 +64,7 @@ class ReminderSchema(BaseModel):
     id: str
     hour: int = Field(..., ge=0, le=23)
     minute: int = Field(..., ge=0, le=59)
-    message: ReminderMessage = Field(default="How was your day today?", max_length=256)
+    message: ReminderMessage = Field(default="How was your day today?", max_length=4096)
     is_enabled: CoercedBool = Field(
         default=True,
         validation_alias=AliasChoices("is_enabled", "isEnabled"),
