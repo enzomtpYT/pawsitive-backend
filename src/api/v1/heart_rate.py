@@ -44,6 +44,7 @@ from src.core.security import (
 from src.models.user import ApiToken, RefreshToken, User
 from src.schemas.heart_rate import (
     BatteryLevelLatestResponse,
+    DailyHeartRateHistoryResponse,
     HeartRateLatestResponse,
     HeartRateStatisticsResponse,
     HeartRateWriteRequest,
@@ -331,6 +332,21 @@ async def read_heart_rate_statistics(
 ) -> HeartRateStatisticsResponse:
     """Read aggregated heart rate statistics for the requested time window."""
     return await HeartRateService.get_statistics(auth.user_id, time_range, db)
+
+
+@router.get("/statistics/daily", response_model=DailyHeartRateHistoryResponse)
+async def read_daily_heart_rate_history(
+    days: int = Query(
+        default=90,
+        ge=0,
+        le=3650,
+        description="Trailing calendar days to aggregate (0 for all history)",
+    ),
+    auth: AuthContext = Depends(require_scope("data:statistics:read")),
+    db: AsyncSession = Depends(get_db),
+) -> DailyHeartRateHistoryResponse:
+    """Read per-day aggregated heart rate & zone statistics for analytics charts."""
+    return await HeartRateService.get_daily_history(auth.user_id, None if days == 0 else days, db)
 
 
 @router.post("/data/ingestion_pause", response_model=IngestionPausePayload)

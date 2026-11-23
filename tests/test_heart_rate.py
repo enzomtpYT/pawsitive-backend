@@ -428,3 +428,54 @@ def test_session_bridge_lifecycle_and_parsing(
     assert res_stop.status_code == 200
     assert res_stop.json()["active"] is False
     assert res_stop.json()["status"] == "disconnected"
+
+
+def test_daily_heart_rate_history_aggregation(
+    client: TestClient,
+    auth_headers: dict[str, str],
+) -> None:
+    res_empty = client.get("/api/v1/statistics/daily?days=30", headers=auth_headers)
+    assert res_empty.status_code == 200
+    assert res_empty.json() == {"days": []}
+
+    day_ms = 24 * 3600 * 1000
+    now = now_ms()
+    day_1_base = now - (2 * day_ms)
+    day_2_base = now - day_ms
+
+    # Day 1: 4 samples spanning resting, light, cardio, peak (30s apart)
+    for idx, bpm in enumerate([64, 102, 132, 154]):
+        r = client.post(
+            "/api/v1/data",
+            headers=auth_headers,
+            json={"measured_at": day_1_base + (idx * 30_000), "data": {"heart_rate": bpm}},
+        )
+        assert r.status_code == 200
+
+    # Day 2: 2 resting samples
+    for idx, bpm in enumerate([68, 72]):
+        r = client.post(
+            "/api/v1/data",
+            headers=auth_headers,
+            json={"measured_at": day_2_base + (idx * 30_000), "data": {"heart_rate": bpm}},
+        )
+        assert r.status_code == 200
+
+    res = client.get("/api/v1/statistics/daily?days=30", headers=auth_headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["days"]) >= 2
+
+    first_day = body["days"][0]
+    assert first_day["min_bpm"] == 64
+    assert first_day["max_bpm"] == 154
+    assert first_day["resting_bpm"] == 64
+    assert first_day["sample_count"] == 4
+    assert first_day["zone_light_min"] > 0
+    assert first_day["zone_cardio_min"] > 0
+    assert first_day["zone_peak_min"] > 0
+
+    # days=0 returns all history
+    res_all = client.get("/api/v1/statistics/daily?days=0", headers=auth_headers)
+    assert res_all.status_code == 200
+    assert len(res_all.json()["days"]) == len(body["days"])

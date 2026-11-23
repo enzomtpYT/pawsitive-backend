@@ -22,6 +22,8 @@ from src.schemas.heart_rate import (
     BatteryLevelData,
     BatteryLevelPayload,
     BatteryLevelSample,
+    DailyHeartRateHistoryResponse,
+    DailyHeartRatePoint,
     HeartRateData,
     HeartRateSample,
     HeartRateStatisticsResponse,
@@ -368,6 +370,70 @@ class HeartRateService:
             streamed_duration_in_seconds=duration_sec,
             calories_burned_in_kcal=calories,
         )
+
+    @classmethod
+    async def get_daily_history(
+        cls, user_id: str, days: int | None, db: AsyncSession
+    ) -> DailyHeartRateHistoryResponse:
+        stmt = select(HeartRateSampleModel.measured_at, HeartRateSampleModel.bpm).where(
+            HeartRateSampleModel.user_id == user_id,
+            HeartRateSampleModel.bpm > 0,
+        )
+        if days is not None:
+            cutoff_ms = now_ms() - (days * 24 * 3600 * 1000)
+            stmt = stmt.where(HeartRateSampleModel.measured_at >= cutoff_ms)
+        stmt = stmt.order_by(HeartRateSampleModel.measured_at.asc())
+
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return DailyHeartRateHistoryResponse(days=[])
+
+        grouped: dict[str, list[tuple[int, int]]] = {}
+        for measured_at, bpm in rows:
+            date_key = datetime.fromtimestamp(measured_at / 1000.0, tz=UTC).strftime("%Y-%m-%d")
+            grouped.setdefault(date_key, []).append((measured_at, bpm))
+
+        daily_points: list[DailyHeartRatePoint] = []
+        for date_key in sorted(grouped.keys()):
+            samples = grouped[date_key]
+            bpms = [bpm for _, bpm in samples]
+            sorted_bpms = sorted(bpms)
+            p10_idx = max(0, min(len(sorted_bpms) - 1, int(len(sorted_bpms) * 0.10)))
+            resting_bpm = sorted_bpms[p10_idx]
+
+            zone_ms = {"resting": 0, "light": 0, "cardio": 0, "peak": 0}
+            for idx, (ts_ms, bpm) in enumerate(samples):
+                if idx == 0:
+                    delta_ms = 1000
+                else:
+                    raw_delta = ts_ms - samples[idx - 1][0]
+                    delta_ms = raw_delta if 0 < raw_delta <= 60_000 else 1000
+
+                if bpm < 95:
+                    zone_ms["resting"] += delta_ms
+                elif bpm < 120:
+                    zone_ms["light"] += delta_ms
+                elif bpm < 145:
+                    zone_ms["cardio"] += delta_ms
+                else:
+                    zone_ms["peak"] += delta_ms
+
+            daily_points.append(
+                DailyHeartRatePoint(
+                    date=date_key,
+                    min_bpm=sorted_bpms[0],
+                    avg_bpm=round(sum(bpms) / len(bpms), 1),
+                    max_bpm=sorted_bpms[-1],
+                    resting_bpm=resting_bpm,
+                    sample_count=len(bpms),
+                    zone_resting_min=round(zone_ms["resting"] / 60_000.0, 1),
+                    zone_light_min=round(zone_ms["light"] / 60_000.0, 1),
+                    zone_cardio_min=round(zone_ms["cardio"] / 60_000.0, 1),
+                    zone_peak_min=round(zone_ms["peak"] / 60_000.0, 1),
+                )
+            )
+
+        return DailyHeartRateHistoryResponse(days=daily_points)
 
     @classmethod
     async def list_widgets(cls, user_id: str, db: AsyncSession) -> list[WidgetEntitySchema]:

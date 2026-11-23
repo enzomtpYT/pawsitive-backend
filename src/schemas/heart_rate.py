@@ -88,6 +88,23 @@ class HeartRateStatisticsResponse(BaseModel):
     calories_burned_in_kcal: int
 
 
+class DailyHeartRatePoint(BaseModel):
+    date: str = Field(description="UTC calendar date (YYYY-MM-DD)")
+    min_bpm: int
+    avg_bpm: float
+    max_bpm: int
+    resting_bpm: int = Field(description="Estimated resting BPM (10th percentile)")
+    sample_count: int
+    zone_resting_min: float = Field(description="Minutes spent below 95 BPM")
+    zone_light_min: float = Field(description="Minutes spent between 95 and 119 BPM")
+    zone_cardio_min: float = Field(description="Minutes spent between 120 and 144 BPM")
+    zone_peak_min: float = Field(description="Minutes spent at or above 145 BPM")
+
+
+class DailyHeartRateHistoryResponse(BaseModel):
+    days: list[DailyHeartRatePoint]
+
+
 class IngestionPausePayload(BaseModel):
     id: str
     started_at: str
