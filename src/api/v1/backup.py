@@ -30,7 +30,7 @@ async def export_backup(
         alias="format",
         description="'v2' for full state envelope or 'legacy' for Pawsitive mobile JSON array",
     ),
-    auth: AuthContext = Depends(require_scope("backup:all")),
+    auth: AuthContext = Depends(require_scope("backup:export")),
     db: AsyncSession = Depends(get_db),
 ) -> BackupV2Payload | list[dict[str, Any]]:
     """Export user backup as either v2 complete snapshot or Pawsitive mobile JSON array."""

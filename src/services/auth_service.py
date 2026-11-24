@@ -554,12 +554,16 @@ class AuthService:
 
     @staticmethod
     async def revoke_user_api_token(db: AsyncSession, user_id: str, token_id: str) -> bool:
+        from src.api.deps import invalidate_api_token_cache
+
         stmt = select(ApiToken).where(ApiToken.id == token_id, ApiToken.user_id == user_id)
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         if token_row is None:
             return False
+        token_hash = token_row.token_hash
         await db.delete(token_row)
         await db.commit()
+        invalidate_api_token_cache(token_hash)
         return True
 
     @staticmethod
@@ -569,6 +573,8 @@ class AuthService:
         token_id: str,
         expires_in_days: int | None = None,
     ) -> ApiTokenCreatedResponse:
+        from src.api.deps import invalidate_api_token_cache
+
         stmt = select(ApiToken).where(
             ApiToken.id == token_id,
             ApiToken.user_id == user_id,
@@ -581,6 +587,7 @@ class AuthService:
                 detail="API token not found",
             )
 
+        old_token_hash = token_row.token_hash
         raw_token, prefix, token_hash = generate_api_token()
         now = now_ms()
         if expires_in_days is not None:
@@ -599,6 +606,7 @@ class AuthService:
 
         await db.commit()
         await db.refresh(token_row)
+        invalidate_api_token_cache(old_token_hash)
 
         return ApiTokenCreatedResponse(
             id=token_row.id,

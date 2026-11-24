@@ -23,12 +23,38 @@ class AuthContext:
     user_id: str
     scopes: list[str]
     auth_method: Literal["jwt", "api_token"]
+    token_id: str | None = None
+    expires_at: int | None = None
 
     def has_scope(self, required_scope: str) -> bool:
         if "*" in self.scopes:
             return True
         valid_scopes = SCOPE_ALIASES.get(required_scope, {required_scope})
         return any(s in self.scopes for s in valid_scopes)
+
+
+@dataclass
+class _CachedPatEntry:
+    cached_at_ms: int
+    token_id: str
+    user_id: str
+    scopes: tuple[str, ...]
+    expires_at: int | None
+    last_used_at: int | None
+
+
+_PAT_CACHE: dict[str, _CachedPatEntry] = {}
+_PAT_CACHE_TTL_MS = 30_000
+_PAT_CACHE_MAX_SIZE = 1024
+_LAST_USED_THROTTLE_MS = 60_000
+
+
+def invalidate_api_token_cache(token_hash: str | None = None) -> None:
+    """Evict one or all cached Personal Access Tokens (must be called on revoke/refresh)."""
+    if token_hash is None:
+        _PAT_CACHE.clear()
+    else:
+        _PAT_CACHE.pop(token_hash, None)
 
 
 SCOPE_ALIASES: dict[str, set[str]] = {
@@ -214,25 +240,60 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
     # 1. Scoped Personal Access Token (paw_pat_...)
     if raw_token.startswith(API_TOKEN_PREFIX):
         token_hash = hash_api_token(raw_token)
+        now = now_ms()
+        cached = _PAT_CACHE.get(token_hash)
+        if cached is not None and (now - cached.cached_at_ms) < _PAT_CACHE_TTL_MS:
+            if cached.expires_at is not None and cached.expires_at < now:
+                _PAT_CACHE.pop(token_hash, None)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="API token has expired",
+                )
+            return AuthContext(
+                user_id=cached.user_id,
+                scopes=list(cached.scopes),
+                auth_method="api_token",
+                token_id=cached.token_id,
+                expires_at=cached.expires_at,
+            )
+
         stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         if token_row is None or token_row.is_revoked:
+            _PAT_CACHE.pop(token_hash, None)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked API token",
             )
-        now = now_ms()
         if token_row.expires_at is not None and token_row.expires_at < now:
+            _PAT_CACHE.pop(token_hash, None)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="API token has expired",
             )
-        token_row.last_used_at = now
-        await db.commit()
+        # Throttle last_used_at DB writes to at most once per minute (avoids 1 Hz writes)
+        effective_last_used = token_row.last_used_at
+        if effective_last_used is None or (now - effective_last_used) >= _LAST_USED_THROTTLE_MS:
+            token_row.last_used_at = now
+            await db.commit()
+            effective_last_used = now
+
+        if len(_PAT_CACHE) >= _PAT_CACHE_MAX_SIZE:
+            _PAT_CACHE.clear()
+        _PAT_CACHE[token_hash] = _CachedPatEntry(
+            cached_at_ms=now,
+            token_id=token_row.id,
+            user_id=token_row.user_id,
+            scopes=tuple(token_row.scopes),
+            expires_at=token_row.expires_at,
+            last_used_at=effective_last_used,
+        )
         return AuthContext(
             user_id=token_row.user_id,
             scopes=list(token_row.scopes),
             auth_method="api_token",
+            token_id=token_row.id,
+            expires_at=token_row.expires_at,
         )
 
     # 2. Signed JWT Access Token

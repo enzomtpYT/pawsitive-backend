@@ -5,18 +5,21 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.v1 import api_v1_router
 from src.core.config import get_settings
 from src.core.database import dispose_engine, get_engine, init_db
+from src.services.heart_rate_service import HeartRateService
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
     yield
+    await HeartRateService.shutdown_all_bridges()
     await dispose_engine()
 
 
@@ -53,6 +56,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    application.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @application.get("/health", tags=["Health"])
     async def health_check() -> dict[str, Any]:
@@ -135,7 +139,10 @@ def create_app() -> FastAPI:
 
             if clean_path and target.is_file():
                 return FileResponse(target)
-            return FileResponse(resolved_static / "index.html")
+            return FileResponse(
+                resolved_static / "index.html",
+                headers={"Cache-Control": "no-cache"},
+            )
     else:
         application.get("/", tags=["Health"])(health_check)
 

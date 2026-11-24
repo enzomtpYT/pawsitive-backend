@@ -1,6 +1,6 @@
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import now_ms
@@ -192,35 +192,29 @@ class SyncService:
         settings_stmt = select(UserSettings).where(
             UserSettings.user_id == user_id, UserSettings.synced_at > effective_since
         )
-        total_entries_stmt = (
-            select(func.count())
-            .select_from(DayEntryModel)
-            .where(DayEntryModel.user_id == user_id, DayEntryModel.is_deleted.is_(False))
-        )
-
+        entry_rows = (await db.execute(entries_stmt)).scalars().all()
+        cat_rows = (await db.execute(cats_stmt)).scalars().all()
+        tag_rows = (await db.execute(tags_stmt)).scalars().all()
+        pal_rows = (await db.execute(pals_stmt)).scalars().all()
+        rem_rows = (await db.execute(rems_stmt)).scalars().all()
         settings_row = (await db.execute(settings_stmt)).scalar_one_or_none()
-        total_server_entries = int((await db.execute(total_entries_stmt)).scalar_one() or 0)
+
+        if effective_since == 0:
+            total_server_entries = sum(1 for r in entry_rows if not r.is_deleted)
+        else:
+            total_entries_stmt = (
+                select(func.count())
+                .select_from(DayEntryModel)
+                .where(DayEntryModel.user_id == user_id, DayEntryModel.is_deleted.is_(False))
+            )
+            total_server_entries = int((await db.execute(total_entries_stmt)).scalar_one() or 0)
+
         return UnifiedSyncPullResponse(
-            entries=[
-                DayEntrySchema.model_validate(r)
-                for r in (await db.execute(entries_stmt)).scalars().all()
-            ],
-            categories=[
-                CategorySchema.model_validate(r)
-                for r in (await db.execute(cats_stmt)).scalars().all()
-            ],
-            custom_tags=[
-                CustomTagSchema.model_validate(r)
-                for r in (await db.execute(tags_stmt)).scalars().all()
-            ],
-            custom_palettes=[
-                CustomPaletteSchema.model_validate(r)
-                for r in (await db.execute(pals_stmt)).scalars().all()
-            ],
-            reminders=[
-                ReminderSchema.model_validate(r)
-                for r in (await db.execute(rems_stmt)).scalars().all()
-            ],
+            entries=[DayEntrySchema.model_validate(r) for r in entry_rows],
+            categories=[CategorySchema.model_validate(r) for r in cat_rows],
+            custom_tags=[CustomTagSchema.model_validate(r) for r in tag_rows],
+            custom_palettes=[CustomPaletteSchema.model_validate(r) for r in pal_rows],
+            reminders=[ReminderSchema.model_validate(r) for r in rem_rows],
             settings=(
                 UserSettingsSchema.model_validate(settings_row)
                 if settings_row is not None
@@ -236,54 +230,48 @@ class SyncService:
         user_id: str,
         since: int = 0,
     ) -> SyncStatusResponse:
-        total_entries_stmt = (
+        # Collapse 7 sequential queries (1 COUNT + 6 MAX) into a single DB round-trip
+        status_stmt = select(
             select(func.count())
             .select_from(DayEntryModel)
             .where(DayEntryModel.user_id == user_id, DayEntryModel.is_deleted.is_(False))
+            .scalar_subquery()
+            .label("total_entries"),
+            select(func.max(DayEntryModel.synced_at))
+            .where(DayEntryModel.user_id == user_id)
+            .scalar_subquery()
+            .label("max_entry"),
+            select(func.max(CategoryModel.synced_at))
+            .where(CategoryModel.user_id == user_id)
+            .scalar_subquery()
+            .label("max_cat"),
+            select(func.max(CustomTagModel.synced_at))
+            .where(CustomTagModel.user_id == user_id)
+            .scalar_subquery()
+            .label("max_tag"),
+            select(func.max(CustomPaletteModel.synced_at))
+            .where(CustomPaletteModel.user_id == user_id)
+            .scalar_subquery()
+            .label("max_pal"),
+            select(func.max(ReminderModel.synced_at))
+            .where(ReminderModel.user_id == user_id)
+            .scalar_subquery()
+            .label("max_rem"),
+            select(func.max(UserSettings.synced_at))
+            .where(UserSettings.user_id == user_id)
+            .scalar_subquery()
+            .label("max_settings"),
         )
-        total_server_entries = int((await db.execute(total_entries_stmt)).scalar_one() or 0)
+        row = (await db.execute(status_stmt)).one()
 
-        # Query max synced_at across all user entities
-        max_entry = (
-            await db.execute(
-                select(func.max(DayEntryModel.synced_at)).where(DayEntryModel.user_id == user_id)
-            )
-        ).scalar_one_or_none() or 0
-        max_cat = (
-            await db.execute(
-                select(func.max(CategoryModel.synced_at)).where(CategoryModel.user_id == user_id)
-            )
-        ).scalar_one_or_none() or 0
-        max_tag = (
-            await db.execute(
-                select(func.max(CustomTagModel.synced_at)).where(CustomTagModel.user_id == user_id)
-            )
-        ).scalar_one_or_none() or 0
-        max_pal = (
-            await db.execute(
-                select(func.max(CustomPaletteModel.synced_at)).where(
-                    CustomPaletteModel.user_id == user_id
-                )
-            )
-        ).scalar_one_or_none() or 0
-        max_rem = (
-            await db.execute(
-                select(func.max(ReminderModel.synced_at)).where(ReminderModel.user_id == user_id)
-            )
-        ).scalar_one_or_none() or 0
-        max_settings = (
-            await db.execute(
-                select(func.max(UserSettings.synced_at)).where(UserSettings.user_id == user_id)
-            )
-        ).scalar_one_or_none() or 0
-
+        total_server_entries = int(row.total_entries or 0)
         latest_server_timestamp = max(
-            int(max_entry),
-            int(max_cat),
-            int(max_tag),
-            int(max_pal),
-            int(max_rem),
-            int(max_settings),
+            int(row.max_entry or 0),
+            int(row.max_cat or 0),
+            int(row.max_tag or 0),
+            int(row.max_pal or 0),
+            int(row.max_rem or 0),
+            int(row.max_settings or 0),
         )
 
         has_changes = latest_server_timestamp > since
@@ -303,15 +291,30 @@ class SyncService:
         fields: tuple[str, ...],
         stamp: int,
     ) -> list[str]:
-        """LWW upsert for entities identified only by (id, user_id)."""
+        """Batch-prefetched LWW upsert for entities identified only by (id, user_id)."""
+        if not items:
+            return []
+        incoming_ids = [item.id for item in items]
+        existing_rows = (
+            (
+                await db.execute(
+                    select(model).where(model.user_id == user_id, model.id.in_(incoming_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_id: dict[str, Any] = {r.id: r for r in existing_rows}
+
         synced_ids: list[str] = []
         for item in items:
-            existing = await db.get(model, (item.id, user_id))
+            existing = by_id.get(item.id)
             if existing is None:
                 row = model(id=item.id, user_id=user_id, synced_at=stamp)
                 for field in fields:
                     setattr(row, field, getattr(item, field))
                 db.add(row)
+                by_id[item.id] = row
             else:
                 _apply_lww(existing, item, fields, stamp)
             synced_ids.append(item.id)
@@ -326,32 +329,43 @@ class SyncService:
         stamp: int,
         vault_enabled: bool | None = None,
     ) -> list[str]:
-        """LWW upsert for day entries, deduplicated by calendar date.
-
-        Two devices logging the same day offline generate different entry IDs. The
-        server keeps a single row per (user, date); clients adopt the server's ID for
-        that date on their next pull (they match incoming rows by id OR date).
-
-        E2EE policy: while the user's vault is enabled, incoming rows that claim to
-        be plaintext are silently dropped (never stored, never cached). Legacy
-        clients pushing plaintext receive an accepted response so their sync cursor
-        marks the batch delivered, but the encrypted server rows stay untouched.
-        This is what makes journal encryption server-side-sticky.
-        """
+        """Batch-prefetched LWW upsert for day entries, deduplicated by calendar date."""
+        if not items:
+            return []
         if vault_enabled is None:
             vault_enabled = await E2eeService.is_enabled(db, user_id)
+
+        eligible_items = [item for item in items if not (vault_enabled and not item.is_encrypted)]
+        by_id: dict[str, DayEntryModel] = {}
+        by_date: dict[str, DayEntryModel] = {}
+        if eligible_items:
+            incoming_ids = [item.id for item in eligible_items]
+            incoming_dates = [item.date for item in eligible_items]
+            existing_rows = (
+                (
+                    await db.execute(
+                        select(DayEntryModel).where(
+                            DayEntryModel.user_id == user_id,
+                            or_(
+                                DayEntryModel.id.in_(incoming_ids),
+                                DayEntryModel.date.in_(incoming_dates),
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for r in existing_rows:
+                by_id[r.id] = r
+                by_date[r.date] = r
 
         synced_ids: list[str] = []
         for item in items:
             if vault_enabled and not item.is_encrypted:
                 synced_ids.append(item.id)
                 continue
-            existing = await db.get(DayEntryModel, (item.id, user_id))
-            if existing is None:
-                by_date = select(DayEntryModel).where(
-                    DayEntryModel.user_id == user_id, DayEntryModel.date == item.date
-                )
-                existing = (await db.execute(by_date)).scalar_one_or_none()
+            existing = by_id.get(item.id) or by_date.get(item.date)
 
             if existing is None:
                 row = DayEntryModel(
@@ -363,10 +377,14 @@ class SyncService:
                 for field in ENTRY_FIELDS:
                     setattr(row, field, getattr(item, field))
                 db.add(row)
-                # Flush so a later item in this batch with the same date sees this row
-                await db.flush()
+                by_id[row.id] = row
+                by_date[row.date] = row
             else:
+                old_date = existing.date
                 _apply_lww(existing, item, ENTRY_FIELDS, stamp)
+                if existing.date != old_date:
+                    by_date.pop(old_date, None)
+                    by_date[existing.date] = existing
             synced_ids.append(item.id)
         await db.flush()
         return synced_ids
@@ -378,17 +396,24 @@ class SyncService:
         items: list[CustomTagSchema],
         stamp: int,
     ) -> list[str]:
-        """LWW upsert for custom tags, deduplicated by (category_id, case-insensitive name)."""
+        """Batch-prefetched LWW upsert for custom tags, deduplicated by (category_id, name)."""
+        if not items:
+            return []
+        existing_rows = (
+            (await db.execute(select(CustomTagModel).where(CustomTagModel.user_id == user_id)))
+            .scalars()
+            .all()
+        )
+        by_id: dict[str, CustomTagModel] = {}
+        by_cat_name: dict[tuple[str, str], CustomTagModel] = {}
+        for r in existing_rows:
+            by_id[r.id] = r
+            by_cat_name[(r.category_id, r.name.strip().lower())] = r
+
         synced_ids: list[str] = []
         for item in items:
-            existing = await db.get(CustomTagModel, (item.id, user_id))
-            if existing is None:
-                by_name = select(CustomTagModel).where(
-                    CustomTagModel.user_id == user_id,
-                    CustomTagModel.category_id == item.category_id,
-                    func.lower(func.trim(CustomTagModel.name)) == item.name.strip().lower(),
-                )
-                existing = (await db.execute(by_name)).scalars().first()
+            norm_key = (item.category_id, item.name.strip().lower())
+            existing = by_id.get(item.id) or by_cat_name.get(norm_key)
 
             if existing is None:
                 if item.is_deleted:
@@ -403,14 +428,18 @@ class SyncService:
                 for field in TAG_FIELDS:
                     setattr(row, field, getattr(item, field))
                 db.add(row)
-                await db.flush()
+                by_id[row.id] = row
+                by_cat_name[norm_key] = row
             else:
-                # If existing was matched ONLY by name (different ID) and item is deleted:
-                # Do NOT delete existing! item was a client duplicate with a different ID.
                 if existing.id != item.id and item.is_deleted:
                     synced_ids.append(item.id)
                     continue
+                old_key = (existing.category_id, existing.name.strip().lower())
                 _apply_lww(existing, item, TAG_FIELDS, stamp)
+                new_key = (existing.category_id, existing.name.strip().lower())
+                if new_key != old_key:
+                    by_cat_name.pop(old_key, None)
+                    by_cat_name[new_key] = existing
             synced_ids.append(item.id)
         await db.flush()
         return synced_ids

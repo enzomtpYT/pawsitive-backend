@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import websockets
 from fastapi import HTTPException, WebSocket, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect
 from websockets.typing import Origin
@@ -323,8 +323,67 @@ class HeartRateService:
             )
 
         cutoff_ms = now_ms() - (range_hours * 3600 * 1000)
+
+        # Push time-series aggregation into PostgreSQL SQL (avoids loading raw rows)
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            pg_stmt = text(
+                """
+                WITH ordered AS (
+                    SELECT
+                        bpm,
+                        measured_at,
+                        LAG(measured_at) OVER (ORDER BY measured_at ASC) AS prev_ts
+                    FROM heart_rate_samples
+                    WHERE user_id = :uid AND bpm > 0 AND measured_at >= :cutoff_ms
+                )
+                SELECT
+                    COUNT(*)::bigint AS cnt,
+                    MAX(bpm)::int AS max_bpm,
+                    MIN(bpm)::int AS min_bpm,
+                    AVG(bpm)::float AS avg_bpm,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN prev_ts IS NULL THEN 0
+                                WHEN (measured_at - prev_ts) > 0
+                                     AND (measured_at - prev_ts) <= 60000
+                                    THEN (measured_at - prev_ts)
+                                ELSE 1000
+                            END
+                        ),
+                        0
+                    )::bigint AS duration_ms
+                FROM ordered
+                """
+            )
+            agg = (await db.execute(pg_stmt, {"uid": user_id, "cutoff_ms": cutoff_ms})).one()
+            cnt = int(agg.cnt or 0)
+            if cnt == 0:
+                return HeartRateStatisticsResponse(
+                    maximum_beats_per_minute=0,
+                    minimum_beats_per_minute=0,
+                    average_beats_per_minute=0,
+                    streamed_duration_in_seconds=0,
+                    calories_burned_in_kcal=0,
+                )
+            max_bpm = int(agg.max_bpm)
+            min_bpm = int(agg.min_bpm)
+            avg_bpm = round(float(agg.avg_bpm))
+            duration_ms = 1000 if cnt == 1 else int(agg.duration_ms or 0)
+            duration_sec = max(1, duration_ms // 1000)
+            kcal_per_min = max(1.2, (avg_bpm - 50) * 0.09)
+            calories = round(kcal_per_min * (duration_sec / 60.0))
+            return HeartRateStatisticsResponse(
+                maximum_beats_per_minute=max_bpm,
+                minimum_beats_per_minute=min_bpm,
+                average_beats_per_minute=avg_bpm,
+                streamed_duration_in_seconds=duration_sec,
+                calories_burned_in_kcal=calories,
+            )
+
         stmt = (
-            select(HeartRateSampleModel)
+            select(HeartRateSampleModel.measured_at, HeartRateSampleModel.bpm)
             .where(
                 HeartRateSampleModel.user_id == user_id,
                 HeartRateSampleModel.bpm > 0,
@@ -332,7 +391,7 @@ class HeartRateService:
             )
             .order_by(HeartRateSampleModel.measured_at.asc())
         )
-        rows = (await db.execute(stmt)).scalars().all()
+        rows = (await db.execute(stmt)).all()
         if not rows:
             return HeartRateStatisticsResponse(
                 maximum_beats_per_minute=0,
@@ -342,7 +401,7 @@ class HeartRateService:
                 calories_burned_in_kcal=0,
             )
 
-        bpms = [r.bpm for r in rows]
+        bpms = [int(bpm) for _, bpm in rows]
         max_bpm = max(bpms)
         min_bpm = min(bpms)
         avg_bpm = round(sum(bpms) / len(bpms))
@@ -350,7 +409,7 @@ class HeartRateService:
         # Estimate active streaming duration by summing contiguous intervals (<= 60s gap)
         duration_ms = 0
         for i in range(1, len(rows)):
-            delta = rows[i].measured_at - rows[i - 1].measured_at
+            delta = int(rows[i][0]) - int(rows[i - 1][0])
             if 0 < delta <= 60_000:
                 duration_ms += delta
             else:
@@ -375,12 +434,97 @@ class HeartRateService:
     async def get_daily_history(
         cls, user_id: str, days: int | None, db: AsyncSession
     ) -> DailyHeartRateHistoryResponse:
+        cutoff_ms = now_ms() - (days * 24 * 3600 * 1000) if days is not None else None
+
+        # Push daily bucketing, P10 resting BPM, and HR zone durations into PostgreSQL SQL
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            cutoff_clause = "AND measured_at >= :cutoff_ms" if cutoff_ms is not None else ""
+            pg_stmt = text(
+                f"""
+                WITH scoped AS (
+                    SELECT
+                        to_char(
+                            to_timestamp(measured_at / 1000.0) AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD'
+                        ) AS date_key,
+                        measured_at,
+                        bpm
+                    FROM heart_rate_samples
+                    WHERE user_id = :uid AND bpm > 0 {cutoff_clause}
+                ),
+                with_prev AS (
+                    SELECT
+                        date_key,
+                        measured_at,
+                        bpm,
+                        LAG(measured_at) OVER (
+                            PARTITION BY date_key ORDER BY measured_at ASC
+                        ) AS prev_ts
+                    FROM scoped
+                ),
+                with_delta AS (
+                    SELECT
+                        date_key,
+                        bpm,
+                        CASE
+                            WHEN prev_ts IS NULL THEN 1000
+                            WHEN (measured_at - prev_ts) > 0
+                                 AND (measured_at - prev_ts) <= 60000
+                                THEN (measured_at - prev_ts)
+                            ELSE 1000
+                        END AS delta_ms
+                    FROM with_prev
+                )
+                SELECT
+                    date_key,
+                    MIN(bpm)::int AS min_bpm,
+                    AVG(bpm)::float AS avg_bpm,
+                    MAX(bpm)::int AS max_bpm,
+                    percentile_disc(0.10) WITHIN GROUP (ORDER BY bpm)::int AS resting_bpm,
+                    COUNT(*)::int AS sample_count,
+                    COALESCE(SUM(CASE WHEN bpm < 95 THEN delta_ms ELSE 0 END), 0)::bigint
+                        AS resting_ms,
+                    COALESCE(
+                        SUM(CASE WHEN bpm >= 95 AND bpm < 120 THEN delta_ms ELSE 0 END), 0
+                    )::bigint AS light_ms,
+                    COALESCE(
+                        SUM(CASE WHEN bpm >= 120 AND bpm < 145 THEN delta_ms ELSE 0 END), 0
+                    )::bigint AS cardio_ms,
+                    COALESCE(SUM(CASE WHEN bpm >= 145 THEN delta_ms ELSE 0 END), 0)::bigint
+                        AS peak_ms
+                FROM with_delta
+                GROUP BY date_key
+                ORDER BY date_key ASC
+                """
+            )
+            params: dict[str, Any] = {"uid": user_id}
+            if cutoff_ms is not None:
+                params["cutoff_ms"] = cutoff_ms
+            pg_rows = (await db.execute(pg_stmt, params)).all()
+            return DailyHeartRateHistoryResponse(
+                days=[
+                    DailyHeartRatePoint(
+                        date=str(r.date_key),
+                        min_bpm=int(r.min_bpm),
+                        avg_bpm=round(float(r.avg_bpm), 1),
+                        max_bpm=int(r.max_bpm),
+                        resting_bpm=int(r.resting_bpm),
+                        sample_count=int(r.sample_count),
+                        zone_resting_min=round(int(r.resting_ms) / 60_000.0, 1),
+                        zone_light_min=round(int(r.light_ms) / 60_000.0, 1),
+                        zone_cardio_min=round(int(r.cardio_ms) / 60_000.0, 1),
+                        zone_peak_min=round(int(r.peak_ms) / 60_000.0, 1),
+                    )
+                    for r in pg_rows
+                ]
+            )
+
         stmt = select(HeartRateSampleModel.measured_at, HeartRateSampleModel.bpm).where(
             HeartRateSampleModel.user_id == user_id,
             HeartRateSampleModel.bpm > 0,
         )
-        if days is not None:
-            cutoff_ms = now_ms() - (days * 24 * 3600 * 1000)
+        if cutoff_ms is not None:
             stmt = stmt.where(HeartRateSampleModel.measured_at >= cutoff_ms)
         stmt = stmt.order_by(HeartRateSampleModel.measured_at.asc())
 
@@ -561,19 +705,35 @@ class HeartRateService:
     async def broadcast_sample(cls, user_id: str, sample: HeartRateSample) -> None:
         async with cls._get_lock():
             subscribers = list(cls._subscribers.get(user_id, set()))
+        if not subscribers:
+            return
 
-        for ws, mode in subscribers:
+        plain_text = str(sample.data.heart_rate)
+        json_text = json.dumps(
+            {
+                "measured_at": sample.measured_at,
+                "data": {"heart_rate": sample.data.heart_rate},
+            }
+        )
+
+        async def _send_one(ws: WebSocket, mode: str) -> WebSocket | None:
             try:
-                if mode == "text_plain_only_heart_rate":
-                    await ws.send_text(str(sample.data.heart_rate))
-                else:
-                    payload: dict[str, Any] = {
-                        "measured_at": sample.measured_at,
-                        "data": {"heart_rate": sample.data.heart_rate},
-                    }
-                    await ws.send_json(payload)
-            except (WebSocketDisconnect, RuntimeError, ConnectionResetError, OSError):
-                await cls.unregister_subscriber(user_id, ws)
+                text_frame = plain_text if mode == "text_plain_only_heart_rate" else json_text
+                await asyncio.wait_for(ws.send_text(text_frame), timeout=2.0)
+                return None
+            except (
+                TimeoutError,
+                WebSocketDisconnect,
+                RuntimeError,
+                ConnectionResetError,
+                OSError,
+            ):
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws, mode) for ws, mode in subscribers))
+        for dead_ws in results:
+            if dead_ws is not None:
+                await cls.unregister_subscriber(user_id, dead_ws)
 
     @classmethod
     async def broadcast_v2_event(
@@ -586,19 +746,35 @@ class HeartRateService:
     ) -> None:
         async with cls._get_lock():
             user_subs = list(cls._v2_subscribers.get(user_id, {}).items())
+        targets = [ws for ws, subscribed_types in user_subs if event_type in subscribed_types]
+        if not targets:
+            return
 
-        envelope: dict[str, Any] = {
-            "type": event_type,
-            "timestamp": _ms_to_iso8601(timestamp_ms),
-            payload_key: payload_value,
-        }
-        for ws, subscribed_types in user_subs:
-            if event_type not in subscribed_types:
-                continue
+        serialized = json.dumps(
+            {
+                "type": event_type,
+                "timestamp": _ms_to_iso8601(timestamp_ms),
+                payload_key: payload_value,
+            }
+        )
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(envelope)
-            except (WebSocketDisconnect, RuntimeError, ConnectionResetError, OSError):
-                await cls.unregister_v2_subscriber(user_id, ws)
+                await asyncio.wait_for(ws.send_text(serialized), timeout=2.0)
+                return None
+            except (
+                TimeoutError,
+                WebSocketDisconnect,
+                RuntimeError,
+                ConnectionResetError,
+                OSError,
+            ):
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in targets))
+        for dead_ws in results:
+            if dead_ws is not None:
+                await cls.unregister_v2_subscriber(user_id, dead_ws)
 
     @classmethod
     async def start_session_bridge(
@@ -694,34 +870,45 @@ class HeartRateService:
         )
 
     @classmethod
-    async def _run_sse_fallback_listener(
+    async def shutdown_all_bridges(cls) -> None:
+        """Cancel all active background session bridge tasks cleanly on server shutdown."""
+        user_ids = list(cls._bridge_tasks.keys())
+        for user_id in user_ids:
+            await cls.stop_session_bridge(user_id)
+
+    @classmethod
+    async def _run_sse_fallback_once(
         cls,
         user_id: str,
         session_id: str,
+        max_duration_sec: float = 30.0,
     ) -> None:
+        """Fallback SSE listener used only while primary WebSocket is unavailable."""
         sse_url = f"https://{_DEFAULT_RELAY_HOST}/api/device/{session_id}/heartbeat"
-        while cls._bridge_states.get(
-            user_id, SessionBridgeStatusResponse(active=False, status="disconnected")
-        ).active:
-            try:
-                async with (
-                    httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=60.0)) as client,
-                    client.stream("GET", sse_url) as response,
-                ):
-                    if response.status_code != 200:
-                        await asyncio.sleep(5.0)
+        deadline = asyncio.get_running_loop().time() + max_duration_sec
+        try:
+            async with (
+                httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=max_duration_sec)) as client,
+                client.stream("GET", sse_url) as response,
+            ):
+                if response.status_code != 200:
+                    return
+                async for line in response.aiter_lines():
+                    state = cls._bridge_states.get(user_id)
+                    if state is None or not state.active:
+                        return
+                    if asyncio.get_running_loop().time() >= deadline:
+                        return
+                    if not line.startswith("data:"):
                         continue
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        payload_str = line.removeprefix("data:").strip()
-                        bpm = parse_session_bridge_frame(payload_str)
-                        if bpm is not None:
-                            await cls._ingest_bridge_bpm(user_id, bpm)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                await asyncio.sleep(3.0)
+                    payload_str = line.removeprefix("data:").strip()
+                    bpm = parse_session_bridge_frame(payload_str)
+                    if bpm is not None:
+                        await cls._ingest_bridge_bpm(user_id, bpm)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
 
     @classmethod
     async def _run_session_bridge_loop(
@@ -729,10 +916,6 @@ class HeartRateService:
         user_id: str,
         session_id: str,
     ) -> None:
-        sse_task: asyncio.Task[None] = asyncio.create_task(
-            cls._run_sse_fallback_listener(user_id, session_id)
-        )
-
         try:
             while True:
                 state = cls._bridge_states.get(user_id)
@@ -820,10 +1003,8 @@ class HeartRateService:
                             last_received_at=cur.last_received_at,
                             error=str(exc)[:120],
                         )
+                    # Only fall back to SSE when primary WebSocket is down (no 2x duplicate writes)
+                    await cls._run_sse_fallback_once(user_id, session_id, max_duration_sec=15.0)
                     await asyncio.sleep(3.0)
         except asyncio.CancelledError:
             return
-        finally:
-            sse_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sse_task

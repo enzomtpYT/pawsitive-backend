@@ -30,9 +30,11 @@ from src.api.deps import (
     authenticate_token_string,
     get_auth_context,
     get_db,
+    invalidate_api_token_cache,
     require_scope,
 )
 from src.core.config import get_settings
+from src.core.database import get_session_factory
 from src.core.security import (
     API_TOKEN_PREFIX,
     create_refresh_token,
@@ -503,14 +505,15 @@ async def stream_real_time_heart_rate(
     widget_id: str | None = Query(default=None),
     response_mode: str = Query(default="json"),
     types: str | None = Query(default=None),
-    db: AsyncSession = Depends(get_db),
 ) -> None:
     """Live v1 WebSocket stream of heart rate telemetry (supports read and write)."""
     if types is not None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    auth = await _resolve_ws_auth(websocket, access_token, widget_id, db)
+    factory = get_session_factory()
+    async with factory() as auth_db:
+        auth = await _resolve_ws_auth(websocket, access_token, widget_id, auth_db)
     if auth is None or (
         not auth.has_scope("data:heart_rate:read") and not auth.has_scope("data:heart_rate:write")
     ):
@@ -548,13 +551,14 @@ async def stream_real_time_heart_rate(
                         measured_ms = _parse_measured_at_ms(ts)
                         hr_int = round(hr) if isinstance(hr, (int, float)) else None
                         bat_int = round(bat_pct) if isinstance(bat_pct, (int, float)) else None
-                        await HeartRateService.record_telemetry(
-                            user_id=auth.user_id,
-                            heart_rate=hr_int,
-                            battery_percent=bat_int,
-                            measured_at=measured_ms,
-                            db=db,
-                        )
+                        async with factory() as write_db:
+                            await HeartRateService.record_telemetry(
+                                user_id=auth.user_id,
+                                heart_rate=hr_int,
+                                battery_percent=bat_int,
+                                measured_at=measured_ms,
+                                db=write_db,
+                            )
                         await websocket.send_json(
                             {
                                 "status": "ok",
@@ -576,10 +580,11 @@ async def stream_real_time_v2(
     access_token: str | None = Query(default=None),
     widget_id: str | None = Query(default=None),
     types: str = Query(default="heart_rate"),
-    db: AsyncSession = Depends(get_db),
 ) -> None:
     """Live v2 WebSocket stream emitting typed heart_rate, battery_level, and ingestion_pause."""
-    auth = await _resolve_ws_auth(websocket, access_token, widget_id, db)
+    factory = get_session_factory()
+    async with factory() as auth_db:
+        auth = await _resolve_ws_auth(websocket, access_token, widget_id, auth_db)
     if auth is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
@@ -634,7 +639,6 @@ async def stream_real_time_v2(
 async def validate_token(
     request: Request,
     auth: AuthContext = Depends(get_auth_context),
-    db: AsyncSession = Depends(get_db),
 ) -> TokenValidationResponse:
     """Validate token and return its client_id, scopes, remaining lifetime, and profile_id."""
     auth_header = request.headers.get("authorization")
@@ -645,15 +649,10 @@ async def validate_token(
         raw_token = request.query_params["access_token"]
 
     if raw_token.startswith(API_TOKEN_PREFIX):
-        token_hash = hash_api_token(raw_token)
-        stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
-        token_row = (await db.execute(stmt)).scalar_one_or_none()
         expires_in = 31536000
-        client_id = "pawsitive-api-client"
-        if token_row is not None:
-            client_id = token_row.id
-            if token_row.expires_at is not None:
-                expires_in = max(0, int((token_row.expires_at - now_ms()) / 1000))
+        client_id = auth.token_id or "pawsitive-api-client"
+        if auth.expires_at is not None:
+            expires_in = max(0, int((auth.expires_at - now_ms()) / 1000))
         return TokenValidationResponse(
             token=raw_token,
             client_id=client_id,
@@ -1099,6 +1098,7 @@ async def revoke_oauth_token(
                 )
             token_row.is_revoked = True
             await db.commit()
+            invalidate_api_token_cache(token_hash)
         return {"status": "ok"}
 
     try:

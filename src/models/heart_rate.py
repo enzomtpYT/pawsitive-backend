@@ -1,7 +1,7 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, ForeignKey, Index, Integer, String
+from sqlalchemy import BigInteger, Boolean, ForeignKey, Index, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.core.database import Base, JSONVariant
@@ -14,15 +14,24 @@ class HeartRateSampleModel(Base):
     """Persisted heart-rate and device battery sample for real-time telemetry and history."""
 
     __tablename__ = "heart_rate_samples"
-    __table_args__ = (Index("ix_heart_rate_samples_user_measured", "user_id", "measured_at"),)
+    __table_args__ = (
+        Index("ix_heart_rate_samples_user_measured", "user_id", "measured_at"),
+        Index(
+            "ix_heart_rate_samples_user_battery_measured",
+            "user_id",
+            "measured_at",
+            postgresql_where=text("battery_percent IS NOT NULL"),
+            sqlite_where=text("battery_percent IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     bpm: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     battery_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    measured_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    measured_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
 
 

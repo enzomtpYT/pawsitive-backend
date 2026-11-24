@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import StaticPool
+from src.api.deps import invalidate_api_token_cache
 from src.core.database import Base, override_database
 from src.main import app
 from src.services.storage_service import LocalStorageBackend, override_storage_backend
@@ -22,6 +23,7 @@ from src.services.storage_service import LocalStorageBackend, override_storage_b
 @pytest.fixture(autouse=True)
 async def setup_test_environment(tmp_path: Path) -> AsyncGenerator[None, None]:
     """Bind an isolated in-memory SQLite database and temporary media directory per test."""
+    invalidate_api_token_cache()
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},

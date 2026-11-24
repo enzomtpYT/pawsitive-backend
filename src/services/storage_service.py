@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 from pathlib import Path
 from typing import Any, Protocol
@@ -178,7 +179,7 @@ class PhotoStorageService:
         ext = ALLOWED_IMAGE_MIMES[mime]
         storage_key = f"{user_id}/{sha256_hash[:2]}/{sha256_hash}{ext}"
         backend = get_storage_backend()
-        backend.put_object(storage_key, content, mime)
+        await asyncio.to_thread(backend.put_object, storage_key, content, mime)
 
         photo_row = EntryPhotoModel(
             user_id=user_id,
@@ -198,11 +199,11 @@ class PhotoStorageService:
         return PhotoStorageService._to_schema(photo_row)
 
     @staticmethod
-    async def get_photo_bytes(
+    async def get_photo_metadata(
         db: AsyncSession,
         user_id: str,
         photo_id: str,
-    ) -> tuple[EntryPhotoModel, bytes]:
+    ) -> EntryPhotoModel:
         stmt = select(EntryPhotoModel).where(
             EntryPhotoModel.id == photo_id,
             EntryPhotoModel.user_id == user_id,
@@ -214,17 +215,18 @@ class PhotoStorageService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Photo not found",
             )
+        return photo_row
 
+    @staticmethod
+    async def read_photo_bytes(photo_row: EntryPhotoModel) -> bytes:
         backend = get_storage_backend()
         try:
-            data = backend.get_object(photo_row.storage_key)
+            return await asyncio.to_thread(backend.get_object, photo_row.storage_key)
         except FileNotFoundError as err:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Photo file missing from storage backend",
             ) from err
-
-        return photo_row, data
 
     @staticmethod
     async def list_user_photos(
@@ -261,7 +263,7 @@ class PhotoStorageService:
         await db.commit()
 
         backend = get_storage_backend()
-        backend.delete_object(photo_row.storage_key)
+        await asyncio.to_thread(backend.delete_object, photo_row.storage_key)
         return True
 
     @staticmethod

@@ -3,6 +3,7 @@ from fastapi import (
     Depends,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     Response,
@@ -92,20 +93,29 @@ async def list_entry_photos(
 @router.get("/photos/{photo_id}")
 async def download_entry_photo(
     photo_id: str,
+    if_none_match: str | None = Header(default=None),
     auth: AuthContext = Depends(require_scope("media:all")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Download the binary content of an uploaded photo."""
-    photo_row, data = await PhotoStorageService.get_photo_bytes(
+    """Download the binary content of an uploaded photo (supports ETag 304)."""
+    photo_row = await PhotoStorageService.get_photo_metadata(
         db=db, user_id=auth.user_id, photo_id=photo_id
     )
+    etag = f'"{photo_row.sha256}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=31536000, immutable",
+    }
+    if if_none_match and (
+        if_none_match.strip() == etag or if_none_match.strip().strip('"') == photo_row.sha256
+    ):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    data = await PhotoStorageService.read_photo_bytes(photo_row)
     return Response(
         content=data,
         media_type=photo_row.mime_type,
-        headers={
-            "ETag": f'"{photo_row.sha256}"',
-            "Cache-Control": "private, max-age=31536000, immutable",
-        },
+        headers=headers,
     )
 
 

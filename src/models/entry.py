@@ -9,6 +9,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -22,6 +23,12 @@ class DayEntryModel(Base):
     __tablename__ = "day_entries"
     __table_args__ = (
         Index("ix_day_entries_user_synced", "user_id", "synced_at"),
+        Index(
+            "ix_day_entries_user_active",
+            "user_id",
+            postgresql_where=text("is_deleted = false"),
+            sqlite_where=text("is_deleted = 0"),
+        ),
         # One calendar day per user, mirroring the mobile app's UNIQUE(date) constraint
         UniqueConstraint("user_id", "date", name="uq_day_entries_user_date"),
     )
