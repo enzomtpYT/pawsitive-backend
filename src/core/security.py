@@ -48,6 +48,8 @@ def create_access_token(
     subject: str,
     scopes: list[str] | None = None,
     expires_delta_minutes: int | None = None,
+    token_class: str = "interactive",
+    client_id: str | None = None,
 ) -> str:
     settings = get_settings()
     expire_minutes = (
@@ -58,17 +60,25 @@ def create_access_token(
     now_sec = int(time.time())
     payload: dict[str, Any] = {
         "sub": subject,
+        "jti": uuid.uuid4().hex,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
         "type": "access",
+        "token_class": token_class,
         "scopes": scopes if scopes is not None else DEFAULT_SCOPES,
         "iat": now_sec,
+        "iat_ms": now_ms(),
         "exp": now_sec + (expire_minutes * 60),
     }
+    if client_id is not None:
+        payload["client_id"] = client_id
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
 def create_refresh_token(
     subject: str,
     expires_delta_days: int | None = None,
+    token_class: str = "interactive",
 ) -> tuple[str, str, int]:
     settings = get_settings()
     expire_days = (
@@ -80,17 +90,84 @@ def create_refresh_token(
     payload: dict[str, Any] = {
         "sub": subject,
         "jti": jti,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
         "type": "refresh",
+        "token_class": token_class,
         "iat": now_sec,
+        "iat_ms": now_ms(),
         "exp": now_sec + (expire_days * 86400),
     }
     encoded = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
     return encoded, jti, expires_at_ms
 
 
+def create_oauth_state_token(provider: str, redirect_uri: str) -> str:
+    """Mint a short-lived signed OAuth2 Login CSRF state token bound to provider & redirect_uri."""
+    settings = get_settings()
+    now_sec = int(time.time())
+    payload: dict[str, Any] = {
+        "type": "oauth_state",
+        "provider": provider,
+        "redirect_uri": redirect_uri,
+        "nonce": secrets.token_urlsafe(16),
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "iat": now_sec,
+        "exp": now_sec + 600,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def verify_oauth_state_token(
+    state: str,
+    expected_provider: str,
+    expected_redirect_uri: str | None = None,
+) -> dict[str, Any]:
+    payload = decode_jwt_token(state)
+    if payload.get("type") != "oauth_state":
+        raise jwt.InvalidTokenError("Invalid state token type")
+    if payload.get("provider") != expected_provider:
+        raise jwt.InvalidTokenError("OAuth state provider mismatch")
+    if expected_redirect_uri and payload.get("redirect_uri") != expected_redirect_uri:
+        raise jwt.InvalidTokenError("OAuth state redirect_uri mismatch")
+    return payload
+
+
+def create_consent_csrf_token(
+    nonce: str,
+    client_id: str,
+    redirect_uri: str,
+    scope: str,
+    response_type: str,
+) -> str:
+    """Mint a short-lived signed CSRF token for /oauth2/authorize consent approval."""
+    settings = get_settings()
+    now_sec = int(time.time())
+    payload: dict[str, Any] = {
+        "type": "oauth2_consent_csrf",
+        "nonce": nonce,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "response_type": response_type,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "iat": now_sec,
+        "exp": now_sec + 600,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
 def decode_jwt_token(token: str) -> dict[str, Any]:
     settings = get_settings()
-    return jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    return jwt.decode(
+        token,
+        settings.jwt_secret_key,
+        algorithms=[settings.jwt_algorithm],
+        issuer=settings.jwt_issuer,
+        audience=settings.jwt_audience,
+    )
 
 
 def generate_api_token() -> tuple[str, str, str]:

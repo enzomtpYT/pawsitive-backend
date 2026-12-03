@@ -15,14 +15,21 @@ class Settings(BaseSettings):
 
     # Application
     app_name: str = "Pawsitive Backend"
-    app_version: str = "1.2.0"
+    app_version: str = "1.3.0"
     protocol_version: int = 1
     min_client_version: str = "1.0.0"
     environment: Literal["development", "production", "testing"] = "development"
-    cors_origins: list[str] = ["*"]
+    cors_origins: list[str] = [
+        "http://localhost:5173",
+        "http://localhost:8080",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:8080",
+    ]
     static_dir: str = "/app/static"
-    hyperate_key: str = ""
+    relay_bridge_host: str = ""
+    relay_bridge_key: str = ""
     allow_mock_auth: bool = False
+    oauth_allowed_redirect_hosts: list[str] = ["localhost", "127.0.0.1"]
 
     # Database (PostgreSQL in Docker/prod, SQLite async fallback for local dev/tests)
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/pawsitive"
@@ -33,12 +40,19 @@ class Settings(BaseSettings):
     # Security & JWT
     jwt_secret_key: str = "change-me-in-production-to-a-64-char-random-secret-key"
     jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 60 * 24  # 24 hours
+    jwt_issuer: str = "pawsitive-backend"
+    jwt_audience: str = "pawsitive-api"
+    access_token_expire_minutes: int = 30  # 30 minutes (web uses auto-refresh cookie)
     refresh_token_expire_days: int = 30
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
         if self.environment == "production":
+            if self.allow_mock_auth:
+                raise ValueError(
+                    "CRITICAL SECURITY: ALLOW_MOCK_AUTH cannot be enabled in production."
+                )
+
             default_secret = "change-me-in-production-to-a-64-char-random-secret-key"
             placeholder_secret = "replace-with-a-secure-random-64-character-hex-string"
             if (
@@ -49,6 +63,24 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CRITICAL SECURITY: In production, JWT_SECRET_KEY must be configured with a "
                     "secure random string of at least 32 characters."
+                )
+
+            if self.database_url.startswith("postgresql") and (
+                ":postgres@" in self.database_url
+                or "postgres:postgres@" in self.database_url
+                or ":change-me@" in self.database_url
+            ):
+                raise ValueError(
+                    "CRITICAL SECURITY: In production, PostgreSQL must not use default password "
+                    "'postgres'."
+                )
+
+            if self.storage_backend == "s3" and (
+                self.s3_access_key in ("", "minioadmin") or self.s3_secret_key in ("", "minioadmin")
+            ):
+                raise ValueError(
+                    "CRITICAL SECURITY: In production with S3 storage, S3_ACCESS_KEY and "
+                    "S3_SECRET_KEY must not use default 'minioadmin' credentials."
                 )
         return self
 
@@ -61,7 +93,7 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = "http://localhost:8000/api/v1/auth/oauth/google/callback"
 
-    voidauth_base_url: str = "https://auth.enzomtp.party"
+    voidauth_base_url: str = "https://auth.example.com"
     voidauth_client_id: str = ""
     voidauth_client_secret: str = ""
     voidauth_redirect_uri: str = "http://localhost:5173/auth/callback"
@@ -70,6 +102,7 @@ class Settings(BaseSettings):
     storage_backend: Literal["local", "s3"] = "local"
     local_storage_path: str = "./data/media"
     max_upload_size_bytes: int = 10 * 1024 * 1024  # 10 MB per image
+    max_audio_upload_size_bytes: int = 15 * 1024 * 1024  # 15 MB per voice memo
     max_backup_size_bytes: int = 25 * 1024 * 1024  # 25 MB per JSON backup
 
     # S3 / MinIO / Cloudflare R2 Configuration

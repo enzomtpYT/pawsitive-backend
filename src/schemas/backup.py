@@ -1,7 +1,9 @@
 from pydantic import BaseModel, Field
 
 from src.core.security import now_ms
-from src.schemas.entry import DayEntrySchema, EntryPhotoSchema
+from src.schemas.e2ee import E2eeSlotSchema
+from src.schemas.entry import DayEntrySchema, EntryAudioSchema, EntryPhotoSchema
+from src.schemas.heart_rate import WidgetEntitySchema
 from src.schemas.taxonomy import (
     CategorySchema,
     CustomPaletteSchema,
@@ -23,6 +25,9 @@ class BackupV2Payload(BaseModel):
     reminders: list[ReminderSchema] = Field(default_factory=list)
     entries: list[DayEntrySchema] = Field(default_factory=list)
     photos: list[EntryPhotoSchema] = Field(default_factory=list)
+    audio: list[EntryAudioSchema] = Field(default_factory=list)
+    e2ee_slots: list[E2eeSlotSchema] = Field(default_factory=list)
+    telemetry_widgets: list[WidgetEntitySchema] = Field(default_factory=list)
 
 
 class BackupImportSummary(BaseModel):

@@ -116,51 +116,58 @@ graph TD
 
 ```
 Backend/
+├── alembic/                         # Versioned SQLAlchemy/Alembic migrations (001..008)
 ├── src/
 │   ├── api/                         # HTTP controllers & dependency injection
-│   │   ├── deps.py                  # AuthContext, Bearer & Scoped Token guards
+│   │   ├── deps.py                  # AuthContext, Bearer, HttpOnly Cookie & Scoped Token guards
 │   │   └── v1/                      # Versioned routers
-│   │       ├── auth.py              # Login, OAuth callback, JWT refresh, PAT CRUD
-│   │       ├── backup.py            # Dual-format import & export
+│   │       ├── auth.py              # OAuth2/OIDC, JWT/cookie sessions, providers, GDPR & PAT CRUD
+│   │       ├── backup.py            # Streaming dual-format import & export
 │   │       ├── e2ee.py              # Zero-knowledge key slot escrow & conflict resolution
-│   │       ├── heart_rate.py        # Real-time WebSocket stream & batch telemetry
-│   │       ├── media.py             # Photo upload, download, metadata & deletion
+│   │       ├── heart_rate.py        # Real-time WS v1/v2, batch telemetry, HRV & broadcast widgets
+│   │       ├── media.py             # Deduplicated photo & encrypted audio upload/download
 │   │       ├── router.py            # Main v1 router assembly
-│   │       ├── settings.py          # Palettes, categories, tags, reminders & settings
+│   │       ├── settings.py          # Palettes, categories, tags, smart reminders & settings
 │   │       └── sync.py              # Unified and mobile push/pull sync endpoints
 │   ├── core/                        # Infrastructure, database engine & security
 │   │   ├── config.py                # Pydantic Settings & environment variables
-│   │   ├── database.py              # Async SQLAlchemy engine & session factory
+│   │   ├── database.py              # Async SQLAlchemy engine & startup column migrations
+│   │   ├── logging.py               # Structured JSON logging & security audit logger
 │   │   └── security.py              # JWT generation, token hashing & clock utilities
 │   ├── models/                      # SQLAlchemy ORM declarative models
-│   │   ├── e2ee.py                  # E2EESlot
-│   │   ├── entry.py                 # DayEntry, PhotoMetadata
-│   │   ├── heart_rate.py            # HeartRateSample
-│   │   ├── taxonomy.py              # Category, CustomTag, CustomPalette, Reminder
-│   │   └── user.py                  # User, OAuthIdentity, ApiToken, UserSettings
+│   │   ├── e2ee.py                  # E2eeSlotModel
+│   │   ├── entry.py                 # DayEntryModel, EntryPhotoModel, EntryAudioModel
+│   │   ├── heart_rate.py            # HeartRateSampleModel, DailyRollup, Widgets, PairCodes
+│   │   ├── taxonomy.py              # CategoryModel, CustomTagModel, CustomPaletteModel, ReminderModel
+│   │   └── user.py                  # User, OAuthIdentity, ApiToken, RefreshToken, UserSettings
 │   ├── schemas/                     # Pydantic validation & response contracts
-│   │   ├── auth.py                  # Token requests, responses & scopes
-│   │   ├── backup.py                # Backup snapshot structures
+│   │   ├── auth.py                  # Token, session, provider & scope contracts
+│   │   ├── backup.py                # Backup V2 snapshot structures
 │   │   ├── e2ee.py                  # Slot requests, responses & conflict models
-│   │   ├── entry.py                 # DayEntry payload models
-│   │   ├── heart_rate.py            # Heart rate stream frames & batch schemas
+│   │   ├── entry.py                 # DayEntry, Photo & Audio payload models
+│   │   ├── heart_rate.py            # Heart rate/HRV stream frames, batch & widget schemas
 │   │   ├── sync.py                  # Push/Pull batch sync models
-│   │   └── taxonomy.py              # Category & settings models
+│   │   └── taxonomy.py              # Category goals, smart reminders & settings models
 │   ├── services/                    # Core business logic & storage drivers
-│   │   ├── auth_service.py          # OAuth2 providers, JWT management & token hashing
-│   │   ├── backup_service.py        # Import/export format detection & conversion
+│   │   ├── auth_service.py          # OAuth2/OIDC providers, JWT/cookie sessions, GDPR & PATs
+│   │   ├── backup_service.py        # Streaming import/export format detection & conversion
 │   │   ├── e2ee_service.py          # Slot management & overwrite conflict resolution
-│   │   ├── heart_rate_service.py    # Time-series ingestion & WebSocket broadcast
-│   │   ├── storage_service.py       # Pluggable Local/S3 storage backend
-│   │   └── sync_service.py          # LWW sync persistence engine
-│   └── main.py                      # FastAPI app entry point, static Web SPA mount & CORS
-├── tests/                           # Async test suite (Pytest + aiosqlite, 20 test cases)
+│   │   ├── heart_rate_service.py    # Time-series/HRV ingestion, rollups & async WS fanout
+│   │   ├── janitor_service.py       # Background pruning for expired tokens & >90d orphans
+│   │   ├── rate_limit_service.py    # DB-backed sliding-window rate limiter
+│   │   ├── storage_service.py       # Pluggable Local/S3 photo & audio storage backends
+│   │   └── sync_service.py          # Clock-skew clamped LWW sync persistence engine
+│   └── main.py                      # FastAPI app entry point, security headers, static SPA & CORS
+├── tests/                           # Async test suite (Pytest + aiosqlite, 52 test cases)
 │   ├── conftest.py                  # Test fixtures & test clients
 │   ├── test_backup.py               # Import & export tests
 │   ├── test_e2ee.py                 # Key slots, conflict handling & recovery tests
 │   ├── test_health_and_auth.py      # OAuth2, JWT & scoped token tests
 │   ├── test_heart_rate.py           # Heart rate stream & telemetry tests
 │   ├── test_media.py                # Photo deduplication & S3 driver tests
+│   ├── test_security_hardening.py   # Sprint 1 security hardening regression suite
+│   ├── test_sprint2_operational.py  # Sprint 2 operational maturity, rollups & OBS v2 suite
+│   ├── test_sprint4_v130.py         # Sprint 4 v1.3.0 HRV/audio & Wave 4 smart reminders suite
 │   └── test_sync.py                 # LWW conflict resolution tests
 ├── pyproject.toml                   # Project dependencies & quality tool settings
 └── README.md                        # Documentation
@@ -174,70 +181,90 @@ Backend/
 
 | Table | Description | Key Attributes |
 | :--- | :--- | :--- |
-| `users` | User accounts | `id` (UUID), `email`, `username`, `is_active`, `is_e2ee_enabled`, `created_at` |
+| `users` | User accounts | `id` (UUID), `email`, `username`, `is_active`, `token_valid_after`, `created_at` |
 | `oauth_identities` | Linked OAuth providers | `user_id`, `provider` (`voidauth`/`discord`/`google`), `provider_user_id` |
 | `api_tokens` | Scoped Personal Access Tokens | `token_hash` (SHA-256), `scopes` (JSONB), `last_used_at` |
-| `e2ee_slots` | Zero-knowledge key slots | `id` (UUID), `user_id`, `slot_type` (`phrase`/`device`), `wrapped_dek`, `salt`, `iterations`, `device_id` |
-| `day_entries` | Daily habit & mood records | `id` (UUID), `date`, `score`, `scores` (JSONB), `notes`, `tags`, `habits` (JSONB), `is_synced`, `is_deleted` |
-| `heart_rate_samples` | Biometric telemetry | `id`, `user_id`, `heart_rate`, `rr_intervals_ms`, `steps`, `spo2`, `battery`, `measured_at` |
-| `categories` | Tag & habit taxonomies | `id`, `name`, `type` (`tag`/`counter`/`duration`), `unit`, `is_default` |
-| `custom_tags` | Specific item chips | `id`, `category_id`, `name`, `is_custom` |
+| `refresh_tokens` | Scoped session refresh tokens | `jti`, `user_id`, `scopes` (JSONB), `client_id`, `token_class`, `expires_at` |
+| `e2ee_slots` | Zero-knowledge key slots | `user_id`, `slot` (`phrase`/`state`/`device:<uuid>`), `wrap_type`, `wrapped_dek`, `salt`, `iterations` |
+| `day_entries` | Daily habit & mood records | `id`, `date`, `score`, `scores`, `score_timestamps`, `notes`, `tags`, `habits`, `images`, `audio_notes`, `health_metrics`, `is_encrypted`, `payload`, `is_deleted` |
+| `heart_rate_samples` | Biometric telemetry | `id`, `user_id`, `bpm`, `rr_intervals_ms`, `hrv_rmssd`, `battery_percent`, `measured_at` |
+| `heart_rate_daily_rollups` | Incremental daily HR/HRV stats | `user_id`, `day`, `min_bpm`, `max_bpm`, `avg_bpm`, `sample_count`, `avg_hrv_rmssd` |
+| `telemetry_widgets` | OBS/broadcast overlay configs | `id`, `user_id`, `name`, `style_config`, `share_token` |
+| `categories` | Tag & habit taxonomies | `id`, `name`, `type` (`tags`/`counter`/`duration`), `unit`, `goal_value`, `goal_period` |
+| `custom_tags` | Specific item chips | `id`, `category_id`, `name` |
 | `custom_palettes` | User-crafted color themes | `id`, `name`, `colors` (5-color ARGB list), `is_custom` |
-| `reminders` | Configured daily reminders | `id`, `hour`, `minute`, `message`, `is_enabled` |
-| `user_settings` | App preferences | `theme_mode`, `is_amoled`, `active_palette_id`, `biometric_lock_enabled` |
-| `photo_metadata` | Photo attachments | `id`, `sha256_hash`, `file_size`, `content_type`, `storage_path` |
+| `reminders` | Smart daily/weekday reminders | `id`, `hour`, `minute`, `message`, `is_enabled`, `days` (`1..7`), `skip_if_logged` |
+| `user_settings` | App preferences | `theme_mode`, `is_amoled`, `active_palette_id`, `biometric_lock_enabled`, `extra_prefs` |
+| `entry_photos` | Deduplicated photo attachments | `id`, `entry_id`, `sha256`, `size_bytes`, `mime_type`, `storage_key` |
+| `entry_audio` | Deduplicated voice memo attachments | `id`, `entry_id`, `sha256`, `size_bytes`, `duration_ms`, `mime_type`, `storage_key` |
 
 ---
 
 ## 5. API Protocol & Endpoints
 
 ### System & Health Contract
-- `GET /health` – System health and protocol versioning handshake:
+- `GET /health` – DB-aware system health and protocol versioning handshake (returns HTTP `503` when DB is unavailable):
   ```json
   {
     "service": "Pawsitive Backend",
     "status": "healthy",
     "database": "connected",
-    "version": "1.0.0",
+    "version": "1.3.0",
     "protocol_version": 1,
     "min_client_version": "1.0.0",
     "storage_backend": "local",
-    "features": ["oauth2_discord_google", "scoped_api_tokens", "entry_sync", "unified_state_sync", "cloud_backup_v2_and_legacy", "media_storage_deduplicated", "lww_conflict_resolution", "heart_rate_scope_ready"]
+    "features": ["oauth2_discord_google", "oauth2_authorization_server", "scoped_api_tokens", "entry_sync", "unified_state_sync", "cloud_backup_v2_and_legacy", "media_storage_deduplicated", "lww_conflict_resolution", "heart_rate_scope_ready", "telemetry_batch_ingest", "telemetry_intraday_buckets", "telemetry_websocket_v2", "broadcast_widgets", "broadcast_widgets_v2", "hrv_biometrics", "encrypted_audio_memos"]
   }
   ```
 
-### Authentication & Tokens
-- `GET /api/v1/auth/oauth/{provider}/authorize` – Get OAuth2/OIDC authorization URL with PKCE
-- `POST /api/v1/auth/oauth/{provider}/callback` – Exchange authorization code for JWT access & refresh tokens
-- `POST /api/v1/auth/refresh` – Refresh expired JWT access tokens
-- `GET /api/v1/auth/me` – Retrieve authenticated user profile
-- `POST /api/v1/auth/tokens` – Generate a new Scoped Personal Access Token (`paw_pat_...`)
-- `GET /api/v1/auth/tokens` – List active tokens for the user
-- `DELETE /api/v1/auth/tokens/{token_id}` – Revoke a personal access token
+### Authentication, Sessions & Account Lifecycle
+- `GET /api/v1/auth/oauth/{provider}/authorize` – Get OAuth2/OIDC authorization URL with signed Login CSRF `state` & PKCE
+- `POST /api/v1/auth/oauth/{provider}/callback` – Exchange authorization code for JWT access/refresh tokens + `HttpOnly; SameSite=Lax` web cookies
+- `POST /api/v1/auth/refresh` – Rotate single-use refresh token (JSON body or `HttpOnly` cookie)
+- `POST /api/v1/auth/logout` – Revoke refresh token and clear `HttpOnly` session cookies
+- `GET /api/v1/auth/sessions` – List active refresh-token sessions
+- `POST /api/v1/auth/sessions/revoke-all` – Revoke all sessions and bump `users.token_valid_after`
+- `GET /api/v1/auth/providers` & `DELETE /api/v1/auth/providers/{provider}` – Manage linked OAuth providers (prevents unlinking last provider)
+- `GET /api/v1/auth/me` & `DELETE /api/v1/auth/me?confirm=true` – Profile & GDPR cascading account + media deletion
+- `POST /api/v1/auth/tokens`, `GET /api/v1/auth/tokens`, `POST /api/v1/auth/tokens/{token_id}/refresh`, `DELETE /api/v1/auth/tokens/{token_id}` – Scoped Personal Access Token (`paw_pat_...`) lifecycle
 - `GET /api/v1/token/validate` – Fast validation of access tokens and scopes
 
 ### Zero-Knowledge E2EE Slots
 - `GET /api/v1/e2ee/slots` – Fetch active wrapped key slots for the user
-- `PUT /api/v1/e2ee/slots` – Register or update a wrapped DEK slot (returns `409 Conflict` on phrase collision unless `force_reset=true`)
-- `DELETE /api/v1/e2ee/slots/{slot_id}` – Revoke an enrolled device slot
+- `PUT /api/v1/e2ee/slots` – Register or update wrapped DEK slots (overwriting `phrase` or disabling `state` requires `force_reset=true` + interactive JWT)
+- `DELETE /api/v1/e2ee/slots/{slot}` – Revoke device slots (deleting `phrase`/`state` requires `force_reset=true` + interactive JWT)
 
-### Synchronization (LWW Engine)
-- `POST /api/v1/sync/push` – Batch upsert entities (entries, categories, tags, palettes, reminders, settings)
-- `GET /api/v1/sync/pull?since={timestamp}` – Pull delta modifications since epoch ms
-- `POST /api/v1/sync/entries/push` – Mobile-optimized entry push
-- `GET /api/v1/sync/entries/pull?since={timestamp}` – Mobile-optimized entry pull
+### Synchronization & Settings (LWW Engine)
+- `POST /api/v1/sync/push` – Batch upsert entities (clock-skew clamped LWW, explicit `rejected_entry_ids` when vault rejects plaintext, additive `v1.3.0` entry/category/smart-reminder fields)
+- `GET /api/v1/sync/pull?since={timestamp}&cursor=&limit=` – Delta pull with optional cursor pagination (`next_cursor`, `has_more`)
+- `POST /api/v1/sync/entries/push` & `GET /api/v1/sync/entries/pull?since={timestamp}` – Mobile-optimized entry sync
+- `GET|PUT /api/v1/settings`, `GET|POST /api/v1/settings/{palettes|categories|tags|reminders}` – Manage appearance preferences, category goals (`goal_value`/`goal_period`), and smart reminders (`days` ISO `1..7`, `skip_if_logged`)
 
-### Biometrics & Telemetry
-- `WS /api/v1/data/real_time?access_token={token}` – Continuous biometrics WebSocket stream
-- `POST /api/v1/data` – Ingest batch wearable biometric samples
-- `GET /api/v1/data/heart_rate/latest` – Retrieve latest heart rate and biometric reading
+### Biometrics, Telemetry, Watch Pairing & Broadcast Widgets
+- `WS /api/v1/data/real_time` & `WS /api/v2/data/real_time` – Live biometrics WebSocket streams (decoupled background fanout; WS v2 `heartRate` frames include `hrv_rmssd`)
+- `POST /api/v1/data` & `POST /api/v1/data/batch` – Single and batch (up to 500 samples) wearable ingestion accepting optional `rr_intervals_ms` (250–2500 ms) & `hrv_rmssd` (1–300) with incremental `heart_rate_daily_rollups` (`avg_hrv_rmssd`)
+- `GET /api/v1/data/heart_rate/latest`, `GET /api/v1/data/battery_level/latest` – Latest telemetry readings
+- `GET /api/v1/data/heart_rate?from=&to=&bucket=1m|5m|1h` – Intraday bucketed heart rate queries
+- `GET /api/v1/statistics` & `GET /api/v1/statistics/daily?days=` – Aggregated window & daily rollup statistics (including `avg_hrv_rmssd`)
+- `POST /api/v1/watch/pair/init`, `POST /api/v1/watch/pair/poll`, `POST /api/v1/watch/pair/approve` – DB-backed RFC 8628 `device_secret` Wear OS pairing
+- `GET|POST /api/v1/widgets`, `PUT|POST|DELETE /api/v1/widgets/{widget_id}`, `POST /api/v1/widgets/{widget_id}/rotate-token`, `GET /api/v1/widgets/public/{widget_id}?token=` – Broadcast overlays with revocable share tokens
 
 ### Backup & Media
-- `GET /api/v1/backup/export?format={v2|legacy}` – Download complete cloud backup snapshot
-- `POST /api/v1/backup/import` – Import JSON backup payload
-- `POST /api/v1/backup/import/file` – Upload and restore `.json` backup file
-- `POST /api/v1/media/upload` – Upload and deduplicate photo attachment
-- `GET /api/v1/media/{photo_id}/download` – Stream stored photo
+- `GET /api/v1/backup/export?format={v2|legacy}` – Streaming JSON backup export (V2 includes `e2ee_slots`, `telemetry_widgets`, `audio` metadata, category goals, and smart reminder schedules)
+- `POST /api/v1/backup/import` & `POST /api/v1/backup/import/file` – Stream-capped JSON backup import
+- `POST /api/v1/media/photos`, `GET /api/v1/media/photos?cursor=&limit=`, `GET /api/v1/media/photos/{photo_id}`, `DELETE /api/v1/media/photos/{photo_id}` – Magic-byte validated, EXIF-stripped (and `PAW1` E2EE compatible), SHA-256 deduplicated photo storage
+- `POST /api/v1/media/audio`, `GET /api/v1/media/audio?cursor=&limit=`, `GET /api/v1/media/audio/{audio_id}`, `DELETE /api/v1/media/audio/{audio_id}` – Magic-byte validated (WebM/Ogg/M4A/WAV + `PAW1` E2EE blobs, 15 MB cap), SHA-256 deduplicated voice memo storage
+
+### Database Migrations (Alembic)
+```bash
+uv run alembic upgrade head
+```
+Alembic migrations (`alembic/` + `alembic.ini`) are bundled into the Docker runtime image.
+
+### Observability & Maintenance
+- Structured single-line JSON logging (`src/core/logging.py`) with `X-Request-ID` correlation and security audit events (`pawsitive.audit`).
+- PostgreSQL/SQLite-backed sliding-window rate limiting (`rate_limit_events`), pairing codes (`watch_pair_codes`), and ingestion pauses (`ingestion_pauses`) with zero Redis dependency.
+- Lightweight background asyncio janitor (`src/services/janitor_service.py`) pruning expired refresh tokens, stale rate-limit windows, >90-day tombstones, and orphaned media blobs.
 
 ---
 
@@ -257,7 +284,7 @@ uv run ruff check src tests          # Linter (with RUF and T20 print bans)
 uv run ruff format --check src tests # Code formatter
 uv run ty check src tests            # Static typechecker
 uv run vulture src tests             # Dead code analysis
-uv run pytest -v                     # Unit & integration tests (20 tests)
+uv run pytest -v                     # Unit & integration tests (52 tests)
 
 # 3. Start local development server with hot reload
 uv run poe dev

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import jwt
-from fastapi import Depends, Header, HTTPException, Query, status
+from fastapi import Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,14 +17,22 @@ from src.core.security import (
 )
 from src.models.user import ApiToken, User
 
+ACCESS_COOKIE_NAME = "pawsitive_access_token"
+REFRESH_COOKIE_NAME = "pawsitive_refresh_token"
+
 
 @dataclass
 class AuthContext:
     user_id: str
     scopes: list[str]
     auth_method: Literal["jwt", "api_token"]
+    token_class: Literal["interactive", "oauth2_client", "api_token"] = "interactive"
     token_id: str | None = None
     expires_at: int | None = None
+
+    @property
+    def is_interactive_jwt(self) -> bool:
+        return self.auth_method == "jwt" and self.token_class == "interactive"
 
     def has_scope(self, required_scope: str) -> bool:
         if "*" in self.scopes:
@@ -253,6 +261,7 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
                 user_id=cached.user_id,
                 scopes=list(cached.scopes),
                 auth_method="api_token",
+                token_class="api_token",
                 token_id=cached.token_id,
                 expires_at=cached.expires_at,
             )
@@ -292,6 +301,7 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
             user_id=token_row.user_id,
             scopes=list(token_row.scopes),
             auth_method="api_token",
+            token_class="api_token",
             token_id=token_row.id,
             expires_at=token_row.expires_at,
         )
@@ -325,21 +335,70 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
             detail="User account not found",
         )
 
+    raw_iat_ms = payload.get("iat_ms")
+    if isinstance(raw_iat_ms, (int, float)):
+        token_iat_ms = int(raw_iat_ms)
+    else:
+        raw_iat = payload.get("iat")
+        token_iat_ms = int(raw_iat) * 1000 if isinstance(raw_iat, (int, float)) else 0
+
+    if user.token_valid_after > 0 and token_iat_ms < user.token_valid_after:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session token has been invalidated",
+        )
+
+    raw_token_class = payload.get("token_class", "interactive")
+    token_class: Literal["interactive", "oauth2_client"] = (
+        "interactive" if raw_token_class == "interactive" else "oauth2_client"
+    )
     raw_scopes = payload.get("scopes")
     scopes = [str(s) for s in raw_scopes] if isinstance(raw_scopes, list) else list(DEFAULT_SCOPES)
-    return AuthContext(user_id=user.id, scopes=scopes, auth_method="jwt")
+    return AuthContext(
+        user_id=user.id,
+        scopes=scopes,
+        auth_method="jwt",
+        token_class=token_class,
+    )
 
 
 async def get_auth_context(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> AuthContext:
+    """Authenticate via Authorization: Bearer header or HttpOnly session cookie (no query token)."""
+    raw_token: str | None = None
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization.removeprefix("Bearer ").strip()
+    else:
+        cookie_token = request.cookies.get(ACCESS_COOKIE_NAME)
+        if cookie_token:
+            raw_token = cookie_token.strip()
+
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer token or session cookie",
+        )
+
+    return await authenticate_token_string(raw_token, db)
+
+
+async def get_telemetry_auth_context(
+    request: Request,
     authorization: str | None = Header(default=None),
     access_token: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> AuthContext:
+    """Authenticate telemetry & wire-compat routes (header, ?access_token=, or cookie)."""
     raw_token: str | None = None
     if authorization and authorization.startswith("Bearer "):
         raw_token = authorization.removeprefix("Bearer ").strip()
     elif access_token:
         raw_token = access_token.strip()
+    elif request.cookies.get(ACCESS_COOKIE_NAME):
+        raw_token = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
 
     if not raw_token:
         raise HTTPException(
@@ -353,8 +412,8 @@ async def get_auth_context(
 def require_token_minting_permission(
     auth: AuthContext = Depends(get_auth_context),
 ) -> AuthContext:
-    """Ensure token creation is only allowed for interactive sessions or tokens:manage."""
-    if auth.auth_method == "jwt" or "tokens:manage" in auth.scopes or "*" in auth.scopes:
+    """Ensure token creation is only allowed for interactive JWT sessions or tokens:manage."""
+    if auth.is_interactive_jwt or "tokens:manage" in auth.scopes or "*" in auth.scopes:
         return auth
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -366,6 +425,22 @@ def require_scope(
     required_scope: str,
 ) -> Callable[[AuthContext], Coroutine[Any, Any, AuthContext]]:
     async def _dependency(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
+        if not auth.has_scope(required_scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing required token scope: '{required_scope}'",
+            )
+        return auth
+
+    return _dependency
+
+
+def require_telemetry_scope(
+    required_scope: str,
+) -> Callable[[AuthContext], Coroutine[Any, Any, AuthContext]]:
+    async def _dependency(
+        auth: AuthContext = Depends(get_telemetry_auth_context),
+    ) -> AuthContext:
         if not auth.has_scope(required_scope):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

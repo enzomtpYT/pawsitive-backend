@@ -1,5 +1,7 @@
+import json
 import re
 import uuid
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -7,7 +9,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import now_ms
-from src.models.entry import DayEntryModel, EntryPhotoModel
+from src.models.e2ee import E2eeSlotModel
+from src.models.entry import DayEntryModel, EntryAudioModel, EntryPhotoModel
+from src.models.heart_rate import TelemetryWidgetModel
 from src.models.taxonomy import (
     CategoryModel,
     CustomPaletteModel,
@@ -16,7 +20,9 @@ from src.models.taxonomy import (
 )
 from src.models.user import UserSettings
 from src.schemas.backup import BackupImportSummary, BackupV2Payload
-from src.schemas.entry import DayEntrySchema, EntryPhotoSchema
+from src.schemas.e2ee import E2eeSlotSchema
+from src.schemas.entry import DayEntrySchema, EntryAudioSchema, EntryPhotoSchema
+from src.schemas.heart_rate import WidgetEntitySchema
 from src.schemas.sync import UnifiedSyncPushRequest
 from src.schemas.taxonomy import (
     CategorySchema,
@@ -132,6 +138,44 @@ class BackupService:
             )
             for p in (await db.execute(photos_stmt)).scalars().all()
         ]
+        audio_stmt = select(EntryAudioModel).where(
+            EntryAudioModel.user_id == user_id,
+            EntryAudioModel.is_deleted.is_(False),
+        )
+        audio = [
+            EntryAudioSchema(
+                id=a.id,
+                user_id=a.user_id,
+                entry_id=a.entry_id,
+                sha256=a.sha256,
+                storage_backend=a.storage_backend,
+                original_filename=a.original_filename,
+                mime_type=a.mime_type,
+                size_bytes=a.size_bytes,
+                duration_ms=a.duration_ms,
+                created_at=a.created_at,
+                is_deleted=a.is_deleted,
+                download_url=f"/api/v1/media/audio/{a.id}",
+            )
+            for a in (await db.execute(audio_stmt)).scalars().all()
+        ]
+        slots_stmt = (
+            select(E2eeSlotModel)
+            .where(E2eeSlotModel.user_id == user_id)
+            .order_by(E2eeSlotModel.slot.asc())
+        )
+        e2ee_slots = [
+            E2eeSlotSchema.model_validate(s) for s in (await db.execute(slots_stmt)).scalars().all()
+        ]
+        widgets_stmt = (
+            select(TelemetryWidgetModel)
+            .where(TelemetryWidgetModel.user_id == user_id)
+            .order_by(TelemetryWidgetModel.created_at.asc())
+        )
+        telemetry_widgets = [
+            WidgetEntitySchema.model_validate(w)
+            for w in (await db.execute(widgets_stmt)).scalars().all()
+        ]
 
         return BackupV2Payload(
             version=2,
@@ -143,7 +187,45 @@ class BackupService:
             reminders=reminders,
             entries=entries,
             photos=photos,
+            audio=audio,
+            e2ee_slots=e2ee_slots,
+            telemetry_widgets=telemetry_widgets,
         )
+
+    @staticmethod
+    async def stream_v2_backup_json(db: AsyncSession, user_id: str) -> AsyncGenerator[bytes, None]:
+        """Yield a V2 backup JSON document in chunks to avoid duplicating huge strings in memory."""
+        payload = await BackupService.export_v2_backup(db=db, user_id=user_id)
+        data = payload.model_dump(mode="json")
+        header_parts = [
+            f'"version":{json.dumps(data["version"])}',
+            f'"exported_at":{json.dumps(data["exported_at"])}',
+            f'"settings":{json.dumps(data["settings"])}',
+            f'"custom_palettes":{json.dumps(data["custom_palettes"])}',
+            f'"categories":{json.dumps(data["categories"])}',
+            f'"custom_tags":{json.dumps(data["custom_tags"])}',
+            f'"reminders":{json.dumps(data["reminders"])}',
+            f'"photos":{json.dumps(data["photos"])}',
+            f'"audio":{json.dumps(data["audio"])}',
+            f'"e2ee_slots":{json.dumps(data["e2ee_slots"])}',
+            f'"telemetry_widgets":{json.dumps(data["telemetry_widgets"])}',
+        ]
+        yield ("{" + ",".join(header_parts) + ',"entries":[').encode("utf-8")
+        for idx, entry in enumerate(data["entries"]):
+            prefix = "," if idx > 0 else ""
+            yield (prefix + json.dumps(entry)).encode("utf-8")
+        yield b"]}"
+
+    @staticmethod
+    async def stream_legacy_backup_json(
+        db: AsyncSession, user_id: str
+    ) -> AsyncGenerator[bytes, None]:
+        items = await BackupService.export_legacy_pawsitive_array(db=db, user_id=user_id)
+        yield b"["
+        for idx, item in enumerate(items):
+            prefix = "," if idx > 0 else ""
+            yield (prefix + json.dumps(item)).encode("utf-8")
+        yield b"]"
 
     @staticmethod
     async def export_legacy_pawsitive_array(db: AsyncSession, user_id: str) -> list[dict[str, Any]]:
@@ -284,17 +366,19 @@ class BackupService:
             iso_date = normalize_to_iso_date(raw_date)
 
             # E2EE-aware legacy exports carry opaque ciphertext payloads; re-ship them
-            # verbatim (real plaintext fields are never reconstructed server-side).
+            # verbatim (reusing existing entry ID for this date so IDs never churn).
             if item.get("is_encrypted") is True:
                 payload_val = item.get("payload")
                 if isinstance(payload_val, str) and payload_val:
+                    existing_entry = existing_entries_by_date.get(iso_date)
                     entries_to_upsert.append(
                         DayEntrySchema(
-                            id=str(uuid.uuid4()),
+                            id=existing_entry.id if existing_entry else str(uuid.uuid4()),
                             user_id=user_id,
                             date=iso_date,
                             is_encrypted=True,
                             payload=payload_val,
+                            created_at=existing_entry.created_at if existing_entry else now,
                             updated_at=now,
                             is_deleted=False,
                         )

@@ -1,24 +1,36 @@
-from collections.abc import AsyncGenerator
+import logging
+import re
+import time
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.v1 import api_v1_router
 from src.core.config import get_settings
 from src.core.database import dispose_engine, get_engine, init_db
+from src.core.logging import configure_logging, request_id_var
 from src.services.heart_rate_service import HeartRateService
+from src.services.janitor_service import JanitorService
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+logger = logging.getLogger("pawsitive.http")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    configure_logging()
     await init_db()
+    if get_settings().environment != "testing":
+        JanitorService.start_background_loop()
     yield
+    await JanitorService.stop_background_loop()
     await HeartRateService.shutdown_all_bridges()
     await dispose_engine()
 
@@ -53,13 +65,56 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=allow_credentials,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "If-None-Match",
+            "X-Device-Secret",
+            "X-CSRF-Token",
+        ],
     )
     application.add_middleware(GZipMiddleware, minimum_size=1024)
 
-    @application.get("/health", tags=["Health"])
-    async def health_check() -> dict[str, Any]:
+    @application.middleware("http")
+    async def request_id_and_security_headers_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        incoming_id = request.headers.get("x-request-id", "").strip()
+        req_id = incoming_id if _REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex
+        token = request_id_var.set(req_id)
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            request_id_var.reset(token)
+
+        response.headers["X-Request-ID"] = req_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        path = request.url.path
+        if path.startswith(("/api/", "/oauth2/")):
+            response.headers.setdefault("Cache-Control", "no-store")
+        logger.info(
+            "http_request",
+            extra={
+                "structured": {
+                    "request_id": req_id,
+                    "method": request.method,
+                    "path": path,
+                    "status_code": response.status_code,
+                    "duration_ms": elapsed_ms,
+                }
+            },
+        )
+        return response
+
+    @application.get("/health", tags=["Health"], response_model=None)
+    async def health_check() -> JSONResponse:
         from sqlalchemy import text
 
         db_status = "connected"
@@ -70,9 +125,10 @@ def create_app() -> FastAPI:
         except Exception:
             db_status = "unavailable"
 
-        return {
+        is_healthy = db_status == "connected"
+        body = {
             "service": settings.app_name,
-            "status": "healthy" if db_status == "connected" else "degraded",
+            "status": "healthy" if is_healthy else "degraded",
             "database": db_status,
             "version": settings.app_version,
             "protocol_version": settings.protocol_version,
@@ -88,15 +144,22 @@ def create_app() -> FastAPI:
                 "media_storage_deduplicated",
                 "lww_conflict_resolution",
                 "heart_rate_scope_ready",
+                "telemetry_batch_ingest",
+                "telemetry_intraday_buckets",
                 "telemetry_websocket_v2",
                 "broadcast_widgets",
+                "broadcast_widgets_v2",
+                "hrv_biometrics",
+                "encrypted_audio_memos",
             ],
         }
+        return JSONResponse(content=body, status_code=200 if is_healthy else 503)
 
     application.include_router(api_v1_router)
 
     from src.api.v1.heart_rate import (
         oauth2_authorize_endpoint,
+        oauth2_authorize_post_endpoint,
         oauth2_token_endpoint,
         revoke_oauth_token,
         stream_real_time_v2,
@@ -104,6 +167,9 @@ def create_app() -> FastAPI:
 
     application.get("/oauth2/authorize", response_model=None, tags=["Auth"])(
         oauth2_authorize_endpoint
+    )
+    application.post("/oauth2/authorize", response_model=None, tags=["Auth"])(
+        oauth2_authorize_post_endpoint
     )
     application.post("/oauth2/token", status_code=200, tags=["Auth"])(oauth2_token_endpoint)
     application.post("/oauth2/revoke", status_code=200, tags=["Auth"])(revoke_oauth_token)

@@ -17,6 +17,7 @@ class EntryPushRequest(BaseModel):
 class EntryPushResponse(BaseModel):
     status: str = "ok"
     synced_ids: list[str]
+    rejected_ids: list[str] = Field(default_factory=list)
     server_timestamp: int
 
 
@@ -39,6 +40,7 @@ class UnifiedSyncPushRequest(BaseModel):
 class UnifiedSyncPushResponse(BaseModel):
     status: str = "ok"
     synced_entry_ids: list[str] = Field(default_factory=list)
+    rejected_entry_ids: list[str] = Field(default_factory=list)
     synced_category_ids: list[str] = Field(default_factory=list)
     synced_tag_ids: list[str] = Field(default_factory=list)
     synced_palette_ids: list[str] = Field(default_factory=list)
@@ -56,6 +58,8 @@ class UnifiedSyncPullResponse(BaseModel):
     reminders: list[ReminderSchema] = Field(default_factory=list)
     settings: UserSettingsSchema | None = None
     total_server_entries: int = 0
+    next_cursor: str | None = None
+    has_more: bool = False
     server_timestamp: int
 
 

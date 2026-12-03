@@ -17,10 +17,15 @@ class OAuthCallbackRequest(BaseModel):
     code: str
     redirect_uri: str | None = None
     code_verifier: str | None = None
+    state: str | None = None
 
 
 class TokenRefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = None
 
 
 class UserProfileSchema(BaseModel):
@@ -69,3 +74,38 @@ class ApiTokenCreatedResponse(ApiTokenInfoSchema):
     """Returned only once upon creation; contains the raw secret token."""
 
     raw_token: str
+
+
+class SessionInfoSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    jti: str
+    client_id: str | None = None
+    token_class: str = "interactive"
+    scopes: list[str] | None = None
+    created_at: int
+    expires_at: int
+
+
+class SessionListResponse(BaseModel):
+    sessions: list[SessionInfoSchema] = Field(default_factory=list)
+
+
+class RevokeAllSessionsResponse(BaseModel):
+    status: str = "ok"
+    revoked_count: int
+
+
+class LinkedProviderSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    provider: str
+    provider_email: str | None = None
+    provider_username: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class LinkedProvidersResponse(BaseModel):
+    providers: list[LinkedProviderSchema] = Field(default_factory=list)

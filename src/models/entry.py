@@ -1,4 +1,5 @@
 import uuid
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -40,12 +41,19 @@ class DayEntryModel(Base):
     date: Mapped[str] = mapped_column(String(16), nullable=False)  # YYYY-MM-DD
     score: Mapped[int] = mapped_column(Integer, nullable=False)  # 1..5
     scores: Mapped[list[int]] = mapped_column(JSONVariant, default=list, nullable=False)
+    score_timestamps: Mapped[list[int]] = mapped_column(JSONVariant, default=list, nullable=False)
     palette_id: Mapped[str] = mapped_column(String(64), default="classic", nullable=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     tags: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
     emotions: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
     habits: Mapped[dict[str, float]] = mapped_column(JSONVariant, default=dict, nullable=False)
     images: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    audio_notes: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONVariant, default=list, nullable=False
+    )
+    health_metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONVariant, default=dict, nullable=False
+    )
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     # Client-side edit time, used for Last-Write-Wins conflict resolution
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
@@ -78,5 +86,30 @@ class EntryPhotoModel(Base):
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class EntryAudioModel(Base):
+    """Metadata and storage pointer for user-uploaded voice/audio journal memos."""
+
+    __tablename__ = "entry_audio"
+    __table_args__ = (
+        Index("ix_entry_audio_user_sha256", "user_id", "sha256"),
+        Index("ix_entry_audio_user_entry", "user_id", "entry_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    entry_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(16), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

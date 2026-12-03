@@ -1,5 +1,8 @@
+import asyncio
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from fastapi.testclient import TestClient
 from src.core.security import now_ms
 from src.services.heart_rate_service import HeartRateService
@@ -318,15 +321,30 @@ def test_watch_pairing_and_websocket_write_ingestion(
     client: TestClient,
     auth_headers: dict[str, str],
 ) -> None:
-    # 1. Watch requests a 6-digit pairing code
+    # 1. Watch requests a 6-digit pairing code + RFC 8628 device_secret
     res_init = client.post("/api/v1/watch/pair/init")
     assert res_init.status_code == 200
-    code = res_init.json()["code"]
+    init_data = res_init.json()
+    code = init_data["code"]
+    device_secret = init_data["device_secret"]
     assert len(code) == 6
     assert code.isdigit()
+    assert len(device_secret) >= 32
 
-    # 2. Poll before approval -> pending
-    res_poll_pending = client.get(f"/api/v1/watch/pair/poll/{code}")
+    # 1b. Polling without or with wrong device_secret must fail with 403
+    res_poll_no_secret = client.get(f"/api/v1/watch/pair/poll/{code}")
+    assert res_poll_no_secret.status_code == 403
+    res_poll_bad_secret = client.post(
+        "/api/v1/watch/pair/poll",
+        json={"code": code, "device_secret": "wrong_secret_value_123456"},
+    )
+    assert res_poll_bad_secret.status_code == 403
+
+    # 2. Poll before approval with matching device_secret -> pending
+    res_poll_pending = client.post(
+        "/api/v1/watch/pair/poll",
+        json={"code": code, "device_secret": device_secret},
+    )
     assert res_poll_pending.status_code == 200
     assert res_poll_pending.json()["status"] == "pending"
     assert res_poll_pending.json()["access_token"] is None
@@ -340,8 +358,11 @@ def test_watch_pairing_and_websocket_write_ingestion(
     assert res_approve.status_code == 200
     assert res_approve.json()["status"] == "approved"
 
-    # 4. Watch polls again -> receives approved PAT and server_url
-    res_poll_done = client.get(f"/api/v1/watch/pair/poll/{code}")
+    # 4. Watch polls again with device_secret -> receives approved PAT and server_url
+    res_poll_done = client.post(
+        "/api/v1/watch/pair/poll",
+        json={"code": code, "device_secret": device_secret},
+    )
     assert res_poll_done.status_code == 200
     done_data = res_poll_done.json()
     assert done_data["status"] == "approved"
@@ -349,7 +370,10 @@ def test_watch_pairing_and_websocket_write_ingestion(
     assert watch_pat.startswith("paw_pat_")
 
     # 5. Polling consumed code returns 404
-    res_poll_consumed = client.get(f"/api/v1/watch/pair/poll/{code}")
+    res_poll_consumed = client.post(
+        "/api/v1/watch/pair/poll",
+        json={"code": code, "device_secret": device_secret},
+    )
     assert res_poll_consumed.status_code == 404
 
     # 6. Watch streams heart rate + battery over WebSocket v1 using the paired PAT
@@ -381,8 +405,31 @@ def test_watch_pairing_and_websocket_write_ingestion(
 def test_session_bridge_lifecycle_and_parsing(
     client: TestClient,
     auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import src.services.heart_rate_service as hr_mod
     from src.services.heart_rate_service import extract_session_id, parse_session_bridge_frame
+
+    class _FakeBridgeWS:
+        async def __aenter__(self) -> "_FakeBridgeWS":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def send(self, _msg: str) -> None:
+            return None
+
+        def __aiter__(self) -> "_FakeBridgeWS":
+            return self
+
+        async def __anext__(self) -> str:
+            await asyncio.sleep(60)
+            raise StopAsyncIteration
+
+    monkeypatch.setattr(hr_mod, "_get_relay_bridge_host", lambda: "relay.example.test")
+    monkeypatch.setattr(hr_mod, "_get_relay_bridge_key", lambda: "test-relay-key")
+    monkeypatch.setattr(hr_mod.websockets, "connect", lambda *_a, **_kw: _FakeBridgeWS())
 
     assert extract_session_id("1234") == "1234"
     assert extract_session_id("Session ID: 482910") == "482910"

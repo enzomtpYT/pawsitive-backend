@@ -1,11 +1,13 @@
+import base64
+import hashlib
+import hmac
 import html
 import json
 import secrets
 import time
-import uuid
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import jwt
 from fastapi import (
@@ -13,6 +15,7 @@ from fastapi import (
     Body,
     Depends,
     Form,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -22,29 +25,29 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
+    ACCESS_COOKIE_NAME,
     AuthContext,
     authenticate_token_string,
-    get_auth_context,
     get_db,
-    invalidate_api_token_cache,
-    require_scope,
+    get_telemetry_auth_context,
+    require_telemetry_scope,
+    require_token_minting_permission,
 )
 from src.core.config import get_settings
 from src.core.database import get_session_factory
 from src.core.security import (
     API_TOKEN_PREFIX,
-    create_refresh_token,
+    create_consent_csrf_token,
     decode_jwt_token,
-    generate_api_token,
-    hash_api_token,
     now_ms,
 )
-from src.models.user import ApiToken, RefreshToken, User
+from src.models.user import User
 from src.schemas.heart_rate import (
+    BatchTelemetryRequest,
+    BatchTelemetryResponse,
     BatteryLevelLatestResponse,
     DailyHeartRateHistoryResponse,
     HeartRateLatestResponse,
@@ -52,6 +55,7 @@ from src.schemas.heart_rate import (
     HeartRateWriteRequest,
     IngestionPausePayload,
     IngestionPauseRequest,
+    IntradayHeartRateResponse,
     ProfileResponse,
     PublicWidgetOverlayResponse,
     SessionBridgeStartRequest,
@@ -59,6 +63,7 @@ from src.schemas.heart_rate import (
     TokenValidationResponse,
     WatchPairApproveRequest,
     WatchPairInitResponse,
+    WatchPairPollRequest,
     WatchPairPollResponse,
     WidgetCreateRequest,
     WidgetListResponse,
@@ -66,13 +71,21 @@ from src.schemas.heart_rate import (
     WidgetUpdateRequest,
 )
 from src.services.auth_service import VALID_API_SCOPES, AuthService
-from src.services.heart_rate_service import HeartRateService
+from src.services.heart_rate_service import HeartRateService, validate_hrv_fields
+from src.services.rate_limit_service import get_client_ip, rate_limit_ip
 
 router = APIRouter(tags=["Telemetry & Heart Rate"])
 
-# In-memory store for short-lived 6-digit Wear OS pairing codes:
-# code -> {"expires_at_ms": int, "access_token": str | None, "server_url": str | None}
-_WATCH_PAIR_CODES: dict[str, dict[str, Any]] = {}
+_CONSENT_CSRF_COOKIE = "pawsitive_oauth2_csrf"
+
+_WATCH_PAIR_SCOPES = [
+    "telemetry:write",
+    "telemetry:read",
+    "data:heart_rate:write",
+    "data:heart_rate:read",
+    "data:battery_level:write",
+    "data:battery_level:read",
+]
 
 
 def _parse_measured_at_ms(raw_ts: Any) -> int:
@@ -93,7 +106,7 @@ def _parse_measured_at_ms(raw_ts: Any) -> int:
 @router.post("/data", response_model=dict[str, str])
 async def write_heart_rate(
     payload: HeartRateWriteRequest,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(get_telemetry_auth_context),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     """Ingest heart rate reading and/or device battery level for the authenticated user."""
@@ -126,6 +139,12 @@ async def write_heart_rate(
         )
 
     hr_val = round(raw_hr) if raw_hr is not None else None
+    if hr_val is not None and not (1 <= hr_val <= 300):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="heart_rate must be between 1 and 300 BPM",
+        )
+
     bat_val: int | None = None
     if isinstance(raw_bat, (int, float)):
         bat_val = round(raw_bat)
@@ -133,6 +152,19 @@ async def write_heart_rate(
         pct = raw_bat.get("percent")
         if isinstance(pct, (int, float)):
             bat_val = round(pct)
+
+    raw_rr = (
+        payload.data.rr_intervals_ms
+        if payload.data.rr_intervals_ms is not None
+        else payload.rr_intervals_ms
+    )
+    raw_hrv = payload.data.hrv_rmssd if payload.data.hrv_rmssd is not None else payload.hrv_rmssd
+    clean_rr, resolved_hrv, hrv_valid = validate_hrv_fields(raw_rr, raw_hrv)
+    if not hrv_valid:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid HRV/RR-interval values (RR: 250..2500ms max 120; RMSSD: 1..300ms)",
+        )
 
     measured_ms = _parse_measured_at_ms(payload.measured_at)
 
@@ -142,102 +174,180 @@ async def write_heart_rate(
         battery_percent=bat_val,
         measured_at=measured_ms,
         db=db,
+        rr_intervals_ms=clean_rr,
+        hrv_rmssd=resolved_hrv,
     )
     return {"status": "ok"}
 
 
+@router.post("/data/batch", response_model=BatchTelemetryResponse)
+async def write_heart_rate_batch(
+    payload: BatchTelemetryRequest,
+    auth: AuthContext = Depends(get_telemetry_auth_context),
+    db: AsyncSession = Depends(get_db),
+) -> BatchTelemetryResponse:
+    """Bulk-ingest up to 500 wearable heart-rate / battery / HRV samples in one request."""
+    parsed_items: list[tuple[int, int | None, int | None, list[float] | None, float | None]] = []
+    needs_hr_scope = False
+    needs_bat_scope = False
+
+    for item in payload.samples:
+        if item.data is not None:
+            raw_hr = item.data.heart_rate
+            raw_bat = (
+                item.data.battery_level
+                if item.data.battery_level is not None
+                else item.data.battery
+            )
+            raw_rr = (
+                item.data.rr_intervals_ms
+                if item.data.rr_intervals_ms is not None
+                else item.rr_intervals_ms
+            )
+            raw_hrv = item.data.hrv_rmssd if item.data.hrv_rmssd is not None else item.hrv_rmssd
+        else:
+            raw_hr = item.heart_rate if item.heart_rate is not None else item.bpm
+            raw_bat = (
+                item.battery_level
+                if item.battery_level is not None
+                else (item.battery_percent if item.battery_percent is not None else item.battery)
+            )
+            raw_rr = item.rr_intervals_ms
+            raw_hrv = item.hrv_rmssd
+
+        hr_val = round(raw_hr) if isinstance(raw_hr, (int, float)) else None
+        bat_val: int | None = None
+        if isinstance(raw_bat, (int, float)):
+            bat_val = round(raw_bat)
+        elif isinstance(raw_bat, dict):
+            pct = raw_bat.get("percent")
+            if isinstance(pct, (int, float)):
+                bat_val = round(pct)
+
+        if hr_val is not None:
+            needs_hr_scope = True
+        if bat_val is not None:
+            needs_bat_scope = True
+
+        parsed_items.append(
+            (_parse_measured_at_ms(item.measured_at), hr_val, bat_val, raw_rr, raw_hrv)
+        )
+
+    if needs_hr_scope and not auth.has_scope("data:heart_rate:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required token scope: 'data:heart_rate:write'",
+        )
+    if needs_bat_scope and not auth.has_scope("data:battery_level:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required token scope: 'data:battery_level:write'",
+        )
+
+    accepted, rejected = await HeartRateService.record_batch_telemetry(
+        user_id=auth.user_id,
+        items=parsed_items,
+        db=db,
+    )
+    return BatchTelemetryResponse(status="ok", accepted=accepted, rejected=rejected)
+
+
+@router.get(
+    "/data/heart_rate",
+    response_model=IntradayHeartRateResponse,
+    dependencies=[Depends(rate_limit_ip("hr_intraday", limit=120, window_seconds=60))],
+)
+async def read_intraday_heart_rate(
+    from_ms: int | None = Query(default=None, alias="from", ge=0),
+    to_ms: int | None = Query(default=None, alias="to", ge=0),
+    bucket: str = Query(default="5m", description="Aggregation bucket: 1m, 5m, or 1h"),
+    auth: AuthContext = Depends(require_telemetry_scope("data:statistics:read")),
+    db: AsyncSession = Depends(get_db),
+) -> IntradayHeartRateResponse:
+    """Read bucketed intraday heart-rate series (min/avg/max/count per 1m, 5m, or 1h)."""
+    return await HeartRateService.get_intraday_history(
+        user_id=auth.user_id,
+        from_ms=from_ms,
+        to_ms=to_ms,
+        bucket=bucket,
+        db=db,
+    )
+
+
 @router.post("/watch/pair/init", response_model=WatchPairInitResponse)
-async def init_watch_pairing() -> WatchPairInitResponse:
-    """Generate a short-lived 6-digit pairing code for a standalone Wear OS watch."""
-    now = now_ms()
-    expired = [k for k, v in _WATCH_PAIR_CODES.items() if v["expires_at_ms"] < now]
-    for k in expired:
-        _WATCH_PAIR_CODES.pop(k, None)
-
-    code = f"{secrets.randbelow(900000) + 100000}"
-    _WATCH_PAIR_CODES[code] = {
-        "expires_at_ms": now + 600_000,
-        "access_token": None,
-        "server_url": None,
-    }
-    return WatchPairInitResponse(code=code, expires_in=600)
+async def init_watch_pairing(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> WatchPairInitResponse:
+    """Generate a DB-backed 6-digit pairing code + RFC 8628 device_secret for Wear OS."""
+    response.headers["Cache-Control"] = "no-store"
+    return await HeartRateService.init_watch_pairing(db=db, client_ip=get_client_ip(request))
 
 
-_PAIR_POLL_FAILURES: dict[str, list[float]] = {}
+@router.post("/watch/pair/poll", response_model=WatchPairPollResponse)
+async def poll_watch_pairing_post(
+    payload: WatchPairPollRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> WatchPairPollResponse:
+    """RFC 8628-bound watch pairing status poll requiring {code, device_secret}."""
+    response.headers["Cache-Control"] = "no-store"
+    return await HeartRateService.poll_watch_pairing(
+        db=db,
+        code=payload.code,
+        device_secret=payload.device_secret,
+        client_ip=get_client_ip(request),
+    )
 
 
 @router.get("/watch/pair/poll/{code}", response_model=WatchPairPollResponse)
-async def poll_watch_pairing(code: str, request: Request) -> WatchPairPollResponse:
-    """Poll the status of a 6-digit watch pairing code with rate-limiting against enumeration."""
-    client_ip = request.client.host if request.client else "unknown"
-    now_sec = time.time()
-    failures = [t for t in _PAIR_POLL_FAILURES.get(client_ip, []) if now_sec - t < 60.0]
-    if len(failures) >= 10:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many failed pairing attempts. Please slow down.",
-        )
-
-    entry = _WATCH_PAIR_CODES.get(code.strip())
-    if entry is None or entry["expires_at_ms"] < now_ms():
-        _WATCH_PAIR_CODES.pop(code.strip(), None)
-        failures.append(now_sec)
-        _PAIR_POLL_FAILURES[client_ip] = failures
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pairing code expired or invalid",
-        )
-    if entry["access_token"]:
-        tok = entry["access_token"]
-        srv = entry["server_url"]
-        _WATCH_PAIR_CODES.pop(code.strip(), None)
-        return WatchPairPollResponse(status="approved", access_token=tok, server_url=srv)
-    return WatchPairPollResponse(status="pending")
+async def poll_watch_pairing(
+    code: str,
+    request: Request,
+    response: Response,
+    device_secret: str | None = Query(default=None),
+    x_device_secret: str | None = Header(default=None, alias="X-Device-Secret"),
+    db: AsyncSession = Depends(get_db),
+) -> WatchPairPollResponse:
+    """Legacy poll path hardened to require matching device_secret via header or query."""
+    response.headers["Cache-Control"] = "no-store"
+    return await HeartRateService.poll_watch_pairing(
+        db=db,
+        code=code,
+        device_secret=x_device_secret or device_secret,
+        client_ip=get_client_ip(request),
+    )
 
 
 @router.post("/watch/pair/approve", response_model=dict[str, str])
 async def approve_watch_pairing(
     payload: WatchPairApproveRequest,
     request: Request,
-    auth: AuthContext = Depends(get_auth_context),
+    response: Response,
+    auth: AuthContext = Depends(require_token_minting_permission),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     """Approve a 6-digit watch pairing code and issue a scoped wearable PAT."""
-    code = payload.code.strip()
-    entry = _WATCH_PAIR_CODES.get(code)
-    if entry is None or entry["expires_at_ms"] < now_ms():
-        _WATCH_PAIR_CODES.pop(code, None)
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pairing code expired or not found",
-        )
-
-    raw_pat, prefix, token_hash = generate_api_token()
-    now = now_ms()
-    api_token = ApiToken(
-        user_id=auth.user_id,
-        name=f"Wear OS ({payload.device_name[:40]})",
-        token_prefix=prefix,
-        token_hash=token_hash,
-        scopes=[
-            "telemetry:write",
-            "telemetry:read",
-            "data:heart_rate:write",
-            "data:heart_rate:read",
-            "data:battery_level:write",
-            "data:battery_level:read",
-        ],
-        expires_at=now + (365 * 86400 * 1000),
-        is_revoked=False,
-        created_at=now,
-    )
-    db.add(api_token)
-    await db.commit()
+    if not auth.is_interactive_jwt and "*" not in auth.scopes:
+        for req_scope in _WATCH_PAIR_SCOPES:
+            if not auth.has_scope(req_scope):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Cannot mint wearable scope '{req_scope}' not held by caller token",
+                )
 
     origin = f"{request.url.scheme}://{request.url.netloc}"
-    entry["access_token"] = raw_pat
-    entry["server_url"] = origin
-    return {"status": "approved", "code": code}
+    response.headers["Cache-Control"] = "no-store"
+    return await HeartRateService.approve_watch_pairing(
+        db=db,
+        user_id=auth.user_id,
+        code=payload.code,
+        device_name=payload.device_name,
+        origin=origin,
+        scopes=_WATCH_PAIR_SCOPES,
+    )
 
 
 @router.get(
@@ -254,7 +364,7 @@ async def read_latest_heart_rate(
         default="json",
         description="Response format: 'json' or 'text_plain_only_heart_rate'",
     ),
-    auth: AuthContext = Depends(require_scope("data:heart_rate:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:heart_rate:read")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Read the latest recorded heart rate reading for the authenticated user."""
@@ -297,7 +407,7 @@ async def read_latest_battery_level(
         default="json",
         description="Response format: 'json' or 'text_plain_only_heart_rate'",
     ),
-    auth: AuthContext = Depends(require_scope("data:battery_level:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:battery_level:read")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Read the latest recorded battery level of the measuring device."""
@@ -326,17 +436,25 @@ async def read_latest_battery_level(
     )
 
 
-@router.get("/statistics", response_model=HeartRateStatisticsResponse)
+@router.get(
+    "/statistics",
+    response_model=HeartRateStatisticsResponse,
+    dependencies=[Depends(rate_limit_ip("hr_stats", limit=120, window_seconds=60))],
+)
 async def read_heart_rate_statistics(
     time_range: str = Query(default="24h", description="Time range: 24h, 7d, or 30d"),
-    auth: AuthContext = Depends(require_scope("data:statistics:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:statistics:read")),
     db: AsyncSession = Depends(get_db),
 ) -> HeartRateStatisticsResponse:
     """Read aggregated heart rate statistics for the requested time window."""
     return await HeartRateService.get_statistics(auth.user_id, time_range, db)
 
 
-@router.get("/statistics/daily", response_model=DailyHeartRateHistoryResponse)
+@router.get(
+    "/statistics/daily",
+    response_model=DailyHeartRateHistoryResponse,
+    dependencies=[Depends(rate_limit_ip("hr_stats_daily", limit=120, window_seconds=60))],
+)
 async def read_daily_heart_rate_history(
     days: int = Query(
         default=90,
@@ -344,7 +462,7 @@ async def read_daily_heart_rate_history(
         le=3650,
         description="Trailing calendar days to aggregate (0 for all history)",
     ),
-    auth: AuthContext = Depends(require_scope("data:statistics:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:statistics:read")),
     db: AsyncSession = Depends(get_db),
 ) -> DailyHeartRateHistoryResponse:
     """Read per-day aggregated heart rate & zone statistics for analytics charts."""
@@ -354,25 +472,27 @@ async def read_daily_heart_rate_history(
 @router.post("/data/ingestion_pause", response_model=IngestionPausePayload)
 async def create_ingestion_pause(
     payload: IngestionPauseRequest = Body(default_factory=IngestionPauseRequest),
-    auth: AuthContext = Depends(require_scope("data:ingestion_pause:write")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:ingestion_pause:write")),
+    db: AsyncSession = Depends(get_db),
 ) -> IngestionPausePayload:
-    """Pause accepting telemetry data for the user for the specified duration."""
-    return await HeartRateService.set_ingestion_pause(auth.user_id, payload.duration_seconds)
+    """Pause accepting telemetry data for the user for the specified duration (DB-persisted)."""
+    return await HeartRateService.set_ingestion_pause(auth.user_id, payload.duration_seconds, db=db)
 
 
 @router.delete("/data/ingestion_pause", response_model=dict[str, str])
 async def delete_ingestion_pause(
-    auth: AuthContext = Depends(require_scope("data:ingestion_pause:write")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:ingestion_pause:write")),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     """Resume telemetry data ingestion immediately."""
-    await HeartRateService.clear_ingestion_pause(auth.user_id)
+    await HeartRateService.clear_ingestion_pause(auth.user_id, db=db)
     return {"status": "ok"}
 
 
 @router.post("/data/session_bridge/start", response_model=SessionBridgeStatusResponse)
 async def start_session_bridge(
     payload: SessionBridgeStartRequest,
-    auth: AuthContext = Depends(require_scope("data:heart_rate:write")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:heart_rate:write")),
 ) -> SessionBridgeStatusResponse:
     """Start a persistent downstream session bridge by Session ID."""
     return await HeartRateService.start_session_bridge(
@@ -383,7 +503,7 @@ async def start_session_bridge(
 
 @router.post("/data/session_bridge/stop", response_model=SessionBridgeStatusResponse)
 async def stop_session_bridge(
-    auth: AuthContext = Depends(require_scope("data:heart_rate:write")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:heart_rate:write")),
 ) -> SessionBridgeStatusResponse:
     """Stop the active downstream session bridge for the authenticated user."""
     return await HeartRateService.stop_session_bridge(auth.user_id)
@@ -391,7 +511,7 @@ async def stop_session_bridge(
 
 @router.get("/data/session_bridge/status", response_model=SessionBridgeStatusResponse)
 async def get_session_bridge_status(
-    auth: AuthContext = Depends(require_scope("data:heart_rate:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("data:heart_rate:read")),
 ) -> SessionBridgeStatusResponse:
     """Read the current connection status of the downstream session bridge."""
     return HeartRateService.get_session_bridge_status(auth.user_id)
@@ -399,7 +519,7 @@ async def get_session_bridge_status(
 
 @router.get("/widgets", response_model=WidgetListResponse)
 async def list_widgets(
-    auth: AuthContext = Depends(require_scope("widgets:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("widgets:read")),
     db: AsyncSession = Depends(get_db),
 ) -> WidgetListResponse:
     """List all broadcast widgets configured by the authenticated user."""
@@ -410,7 +530,7 @@ async def list_widgets(
 @router.post("/widgets", response_model=WidgetSingleResponse, status_code=status.HTTP_200_OK)
 async def create_widget(
     payload: WidgetCreateRequest,
-    auth: AuthContext = Depends(require_scope("widgets:update")),
+    auth: AuthContext = Depends(require_telemetry_scope("widgets:update")),
     db: AsyncSession = Depends(get_db),
 ) -> WidgetSingleResponse:
     """Create a new broadcast overlay widget."""
@@ -419,21 +539,35 @@ async def create_widget(
 
 
 @router.post("/widgets/{widget_id}", response_model=WidgetSingleResponse)
+@router.put("/widgets/{widget_id}", response_model=WidgetSingleResponse)
 async def update_widget(
     widget_id: str,
     payload: WidgetUpdateRequest,
-    auth: AuthContext = Depends(require_scope("widgets:update")),
+    auth: AuthContext = Depends(require_telemetry_scope("widgets:update")),
     db: AsyncSession = Depends(get_db),
 ) -> WidgetSingleResponse:
-    """Update an existing broadcast overlay widget's configuration."""
+    """Update an existing broadcast overlay widget in-place (preserving widget_id)."""
     widget = await HeartRateService.update_widget(auth.user_id, widget_id, payload, db)
+    return WidgetSingleResponse(widget=widget)
+
+
+@router.post("/widgets/{widget_id}/rotate-token", response_model=WidgetSingleResponse)
+async def rotate_widget_share_token(
+    widget_id: str,
+    response: Response,
+    auth: AuthContext = Depends(require_telemetry_scope("widgets:update")),
+    db: AsyncSession = Depends(get_db),
+) -> WidgetSingleResponse:
+    """Generate or rotate a revocable share_token required by public overlay URLs."""
+    response.headers["Cache-Control"] = "no-store"
+    widget = await HeartRateService.rotate_widget_token(auth.user_id, widget_id, db)
     return WidgetSingleResponse(widget=widget)
 
 
 @router.delete("/widgets/{widget_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_widget(
     widget_id: str,
-    auth: AuthContext = Depends(require_scope("widgets:update")),
+    auth: AuthContext = Depends(require_telemetry_scope("widgets:update")),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Delete a broadcast overlay widget."""
@@ -445,6 +579,7 @@ async def delete_widget(
 @router.get("/widgets/public/{widget_id}", response_model=PublicWidgetOverlayResponse)
 async def get_public_widget_overlay(
     widget_id: str,
+    token: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> PublicWidgetOverlayResponse:
     """Public read-only endpoint for OBS Browser Source overlay rendering."""
@@ -452,10 +587,16 @@ async def get_public_widget_overlay(
     if found is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Widget not found")
     widget_schema, owner_user_id = found
+    if not HeartRateService.verify_widget_share_token(widget_schema, token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing widget share token",
+        )
+    public_widget = widget_schema.model_copy(update={"share_token": None})
     latest_hr = await HeartRateService.get_latest_sample(owner_user_id, db=db)
     latest_bat = await HeartRateService.get_latest_battery(owner_user_id, db=db)
     return PublicWidgetOverlayResponse(
-        widget=widget_schema,
+        widget=public_widget,
         latest_heart_rate=latest_hr.data.heart_rate if latest_hr else None,
         latest_battery_percent=latest_bat.data.battery_level.percent if latest_bat else None,
         measured_at=latest_hr.measured_at if latest_hr else None,
@@ -466,36 +607,56 @@ async def _resolve_ws_auth(
     websocket: WebSocket,
     access_token: str | None,
     widget_id: str | None,
+    widget_token: str | None,
     db: AsyncSession,
-) -> AuthContext | None:
+) -> tuple[AuthContext | None, str | None]:
     if widget_id:
         found = await HeartRateService.get_widget_by_id(widget_id, db)
         if found is None:
-            return None
-        _, owner_user_id = found
-        return AuthContext(
-            user_id=owner_user_id,
-            scopes=["data:heart_rate:read", "data:battery_level:read", "data:ingestion_pause:read"],
-            auth_method="api_token",
+            return None, None
+        widget_schema, owner_user_id = found
+        if not HeartRateService.verify_widget_share_token(widget_schema, widget_token):
+            return None, None
+        return (
+            AuthContext(
+                user_id=owner_user_id,
+                scopes=[
+                    "data:heart_rate:read",
+                    "data:battery_level:read",
+                    "data:ingestion_pause:read",
+                ],
+                auth_method="api_token",
+                token_class="api_token",
+            ),
+            None,
         )
 
     raw_token = access_token
+    chosen_subprotocol: str | None = None
     if not raw_token:
         auth_header = websocket.headers.get("authorization")
         if auth_header and auth_header.startswith("Bearer "):
             raw_token = auth_header.removeprefix("Bearer ").strip()
     if not raw_token:
+        cookie_token = websocket.cookies.get(ACCESS_COOKIE_NAME)
+        if cookie_token:
+            raw_token = cookie_token.strip()
+    if not raw_token:
         protocol_header = websocket.headers.get("sec-websocket-protocol")
         if protocol_header:
-            raw_token = protocol_header.split(",")[0].strip()
+            first_proto = protocol_header.split(",")[0].strip()
+            if first_proto:
+                raw_token = first_proto
+                chosen_subprotocol = first_proto
 
     if not raw_token:
-        return None
+        return None, None
 
     try:
-        return await authenticate_token_string(raw_token, db)
+        ctx = await authenticate_token_string(raw_token, db)
+        return ctx, chosen_subprotocol
     except HTTPException:
-        return None
+        return None, None
 
 
 @router.websocket("/data/real_time")
@@ -503,6 +664,7 @@ async def stream_real_time_heart_rate(
     websocket: WebSocket,
     access_token: str | None = Query(default=None),
     widget_id: str | None = Query(default=None),
+    token: str | None = Query(default=None),
     response_mode: str = Query(default="json"),
     types: str | None = Query(default=None),
 ) -> None:
@@ -513,26 +675,31 @@ async def stream_real_time_heart_rate(
 
     factory = get_session_factory()
     async with factory() as auth_db:
-        auth = await _resolve_ws_auth(websocket, access_token, widget_id, auth_db)
+        auth, subprotocol = await _resolve_ws_auth(
+            websocket, access_token, widget_id, token, auth_db
+        )
     if auth is None or (
         not auth.has_scope("data:heart_rate:read") and not auth.has_scope("data:heart_rate:write")
     ):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
+    await websocket.accept(subprotocol=subprotocol)
     is_subscriber = False
-    if auth.has_scope("data:heart_rate:read"):
-        registered = await HeartRateService.register_subscriber(
-            auth.user_id, websocket, response_mode
-        )
-        if not registered:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
-        is_subscriber = True
-
-    await websocket.accept()
 
     try:
+        if auth.has_scope("data:heart_rate:read"):
+            registered = await HeartRateService.register_subscriber(
+                auth.user_id,
+                websocket,
+                response_mode,
+                is_widget=bool(widget_id),
+            )
+            if not registered:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            is_subscriber = True
+
         while True:
             raw_msg = await websocket.receive_text()
             if auth.has_scope("data:heart_rate:write") and raw_msg.strip().startswith("{"):
@@ -550,7 +717,30 @@ async def stream_real_time_heart_rate(
                         ts = parsed.get("measured_at")
                         measured_ms = _parse_measured_at_ms(ts)
                         hr_int = round(hr) if isinstance(hr, (int, float)) else None
+                        if hr_int is not None and not (1 <= hr_int <= 300):
+                            await websocket.send_json(
+                                {"status": "error", "detail": "heart_rate out of range (1..300)"}
+                            )
+                            continue
                         bat_int = round(bat_pct) if isinstance(bat_pct, (int, float)) else None
+                        raw_rr_ws = (
+                            data_obj.get("rr_intervals_ms")
+                            if data_obj.get("rr_intervals_ms") is not None
+                            else parsed.get("rr_intervals_ms")
+                        )
+                        raw_hrv_ws = (
+                            data_obj.get("hrv_rmssd")
+                            if data_obj.get("hrv_rmssd") is not None
+                            else parsed.get("hrv_rmssd")
+                        )
+                        clean_rr_ws, resolved_hrv_ws, hrv_ok = validate_hrv_fields(
+                            raw_rr_ws if isinstance(raw_rr_ws, list) else None,
+                            raw_hrv_ws if isinstance(raw_hrv_ws, (int, float)) else None,
+                        )
+                        if not hrv_ok:
+                            clean_rr_ws, resolved_hrv_ws = None, None
+                        if hr_int is None and bat_int is None:
+                            continue
                         async with factory() as write_db:
                             await HeartRateService.record_telemetry(
                                 user_id=auth.user_id,
@@ -558,6 +748,8 @@ async def stream_real_time_heart_rate(
                                 battery_percent=bat_int,
                                 measured_at=measured_ms,
                                 db=write_db,
+                                rr_intervals_ms=clean_rr_ws,
+                                hrv_rmssd=resolved_hrv_ws,
                             )
                         await websocket.send_json(
                             {
@@ -579,12 +771,20 @@ async def stream_real_time_v2(
     websocket: WebSocket,
     access_token: str | None = Query(default=None),
     widget_id: str | None = Query(default=None),
+    token: str | None = Query(default=None),
     types: str = Query(default="heart_rate"),
 ) -> None:
     """Live v2 WebSocket stream emitting typed heart_rate, battery_level, and ingestion_pause."""
     factory = get_session_factory()
     async with factory() as auth_db:
-        auth = await _resolve_ws_auth(websocket, access_token, widget_id, auth_db)
+        auth, subprotocol = await _resolve_ws_auth(
+            websocket, access_token, widget_id, token, auth_db
+        )
+        active_pause = (
+            await HeartRateService.get_active_pause_async(auth.user_id, db=auth_db)
+            if auth is not None
+            else None
+        )
     if auth is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
@@ -593,31 +793,40 @@ async def stream_real_time_v2(
     if not requested_types:
         requested_types = {"heart_rate"}
 
-    type_Required_Scope = {
+    type_required_scope = {
         "heart_rate": "data:heart_rate:read",
         "battery_level": "data:battery_level:read",
-        "ingestion_pause": "data:heart_rate:read",
+        "ingestion_pause": "data:ingestion_pause:read",
     }
     valid_types: set[str] = set()
     for t in requested_types:
-        req_scope = type_Required_Scope.get(t)
+        req_scope = type_required_scope.get(t)
         if req_scope is not None:
             if not auth.has_scope(req_scope):
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
             valid_types.add(t)
 
-    registered = await HeartRateService.register_v2_subscriber(auth.user_id, websocket, valid_types)
-    if not registered:
+    if not valid_types:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await websocket.accept()
+    await websocket.accept(subprotocol=subprotocol)
+    registered = False
 
-    # If an ingestion pause is currently active, immediately deliver it upon connection
-    if "ingestion_pause" in valid_types:
-        active_pause = HeartRateService.get_active_pause(auth.user_id)
-        if active_pause is not None:
+    try:
+        registered = await HeartRateService.register_v2_subscriber(
+            auth.user_id,
+            websocket,
+            valid_types,
+            is_widget=bool(widget_id),
+        )
+        if not registered:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        # If an ingestion pause is currently active, immediately deliver it upon connection
+        if "ingestion_pause" in valid_types and active_pause is not None:
             await websocket.send_json(
                 {
                     "type": "ingestion_pause",
@@ -626,27 +835,31 @@ async def stream_real_time_v2(
                 }
             )
 
-    try:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
         pass
     finally:
-        await HeartRateService.unregister_v2_subscriber(auth.user_id, websocket)
+        if registered:
+            await HeartRateService.unregister_v2_subscriber(auth.user_id, websocket)
 
 
 @router.get("/token/validate", response_model=TokenValidationResponse)
 async def validate_token(
     request: Request,
-    auth: AuthContext = Depends(get_auth_context),
+    response: Response,
+    auth: AuthContext = Depends(get_telemetry_auth_context),
 ) -> TokenValidationResponse:
     """Validate token and return its client_id, scopes, remaining lifetime, and profile_id."""
+    response.headers["Cache-Control"] = "no-store"
     auth_header = request.headers.get("authorization")
     raw_token = ""
     if auth_header and auth_header.startswith("Bearer "):
         raw_token = auth_header.removeprefix("Bearer ").strip()
     elif "access_token" in request.query_params:
         raw_token = request.query_params["access_token"]
+    elif request.cookies.get(ACCESS_COOKIE_NAME):
+        raw_token = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
 
     if raw_token.startswith(API_TOKEN_PREFIX):
         expires_in = 31536000
@@ -681,7 +894,7 @@ async def validate_token(
 
 @router.get("/profile", response_model=ProfileResponse)
 async def get_telemetry_profile(
-    auth: AuthContext = Depends(require_scope("profile:read")),
+    auth: AuthContext = Depends(require_telemetry_scope("profile:read")),
     db: AsyncSession = Depends(get_db),
 ) -> ProfileResponse:
     """Get profile information for telemetry clients."""
@@ -714,6 +927,95 @@ def _parse_oauth_scopes(raw_scope: str) -> list[str]:
     return valid
 
 
+async def _issue_oauth2_authorization_redirect(
+    *,
+    auth: AuthContext,
+    response_type: str,
+    client_id: str,
+    redirect_uri: str,
+    requested_scopes: list[str],
+    state: str,
+    code_challenge: str | None,
+    code_challenge_method: str | None,
+    db: AsyncSession,
+) -> RedirectResponse:
+    granted_scopes = [s for s in requested_scopes if auth.has_scope(s) and s != "*"]
+    if not granted_scopes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No permitted scopes were granted from the requested set.",
+        )
+
+    if response_type == "token":
+        raw_pat = await AuthService.issue_oauth2_implicit_token(
+            db=db,
+            user_id=auth.user_id,
+            client_id=client_id,
+            granted_scopes=granted_scopes,
+        )
+        fragment_params: dict[str, str] = {
+            "access_token": raw_pat,
+            "token_type": "bearer",
+            "expires_in": "3600",
+        }
+        if state:
+            fragment_params["state"] = state
+        return RedirectResponse(
+            url=f"{redirect_uri}#{urlencode(fragment_params)}",
+            status_code=status.HTTP_302_FOUND,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    encoded_code = await AuthService.issue_oauth2_auth_code(
+        db=db,
+        user_id=auth.user_id,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        granted_scopes=granted_scopes,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+    )
+    query_params: dict[str, str] = {"code": encoded_code}
+    if state:
+        query_params["state"] = state
+    sep = "&" if "?" in redirect_uri else "?"
+    return RedirectResponse(
+        url=f"{redirect_uri}{sep}{urlencode(query_params)}",
+        status_code=status.HTTP_302_FOUND,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+def _validate_pkce_params(
+    code_challenge: str | None, code_challenge_method: str | None
+) -> tuple[str | None, str | None]:
+    if not code_challenge:
+        return None, None
+    method = code_challenge_method or "S256"
+    if method not in ("S256", "plain"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported code_challenge_method. Expected 'S256' or 'plain'.",
+        )
+    return code_challenge, method
+
+
+def _verify_pkce_verifier(
+    code_verifier: str | None,
+    code_challenge: str,
+    code_challenge_method: str,
+) -> bool:
+    if not code_verifier or not (43 <= len(code_verifier) <= 128):
+        return False
+    if code_challenge_method == "S256":
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        computed = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        return hmac.compare_digest(computed, code_challenge)
+    if code_challenge_method == "plain":
+        return hmac.compare_digest(code_verifier, code_challenge)
+    return False
+
+
 @router.get("/oauth2/authorize", response_model=None)
 async def oauth2_authorize_endpoint(
     request: Request,
@@ -722,118 +1024,65 @@ async def oauth2_authorize_endpoint(
     redirect_uri: str = Query(default="http://localhost:7385/"),
     scope: str = Query(default="data:heart_rate:read data:statistics:read"),
     state: str = Query(default=""),
-    access_token: str | None = Query(default=None),
+    code_challenge: str | None = Query(default=None),
+    code_challenge_method: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """OAuth2 authorization endpoint supporting token and code grants."""
+    """OAuth2 authorization endpoint supporting token and code grants with POST+CSRF consent."""
     if response_type not in ("token", "code"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unsupported response_type. Expected 'token' or 'code'.",
         )
 
-    raw_token = access_token
-    if not raw_token:
-        auth_header = request.headers.get("authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            raw_token = auth_header.removeprefix("Bearer ").strip()
-
-    parsed_redirect = urlparse(redirect_uri)
-    allowed_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "app.enzomtp.party", "auth.enzomtp.party"}
-    if (
-        not parsed_redirect.scheme
-        or parsed_redirect.scheme not in ("http", "https")
-        or not parsed_redirect.netloc
-        or parsed_redirect.hostname not in allowed_hosts
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or unauthorized redirect_uri domain.",
-        )
-
+    AuthService.validate_redirect_uri(redirect_uri)
+    pkce_challenge, pkce_method = _validate_pkce_params(code_challenge, code_challenge_method)
     requested_scopes = _parse_oauth_scopes(scope)
-    granted_scopes = requested_scopes
 
-    if raw_token:
-        auth = await authenticate_token_string(raw_token, db)
-        now = now_ms()
-
-        # Intersect requested scopes with caller's permitted scopes (prevent privilege escalation)
-        granted_scopes = [s for s in requested_scopes if auth.has_scope(s) and s != "*"]
-        if not granted_scopes:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No permitted scopes were granted from the requested set.",
+    # Programmatic API callers supplying explicit Authorization: Bearer header redirect immediately
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        raw_token = auth_header.removeprefix("Bearer ").strip()
+        if raw_token:
+            auth = await authenticate_token_string(raw_token, db)
+            return await _issue_oauth2_authorization_redirect(
+                auth=auth,
+                response_type=response_type,
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                requested_scopes=requested_scopes,
+                state=state,
+                code_challenge=pkce_challenge,
+                code_challenge_method=pkce_method,
+                db=db,
             )
 
-        if response_type == "token":
-            raw_pat, prefix, token_hash = generate_api_token()
-            expires_at = now + (3600 * 1000)  # 1 hour short-lived TTL
-            api_token = ApiToken(
-                user_id=auth.user_id,
-                name=f"OAuth2 ({client_id[:32]})",
-                token_prefix=prefix,
-                token_hash=token_hash,
-                scopes=granted_scopes,
-                expires_at=expires_at,
-                is_revoked=False,
-                created_at=now,
-            )
-            db.add(api_token)
-            await db.commit()
+    # Interactive browser consent screen: submits strictly via POST + signed CSRF cookie/token
+    csrf_nonce = secrets.token_urlsafe(24)
+    csrf_token = create_consent_csrf_token(
+        nonce=csrf_nonce,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        scope=scope,
+        response_type=response_type,
+    )
+    has_session_cookie = bool(request.cookies.get(ACCESS_COOKIE_NAME))
 
-            fragment_params: dict[str, str] = {
-                "access_token": raw_pat,
-                "token_type": "bearer",
-                "expires_in": "3600",
-            }
-            if state:
-                fragment_params["state"] = state
-            return RedirectResponse(
-                url=f"{redirect_uri}#{urlencode(fragment_params)}",
-                status_code=status.HTTP_302_FOUND,
-            )
-
-        # response_type == "code": create single-use authorization code
-        settings = get_settings()
-        jti = uuid.uuid4().hex
-        now_sec = int(time.time())
-        code_payload: dict[str, Any] = {
-            "sub": auth.user_id,
-            "jti": jti,
-            "type": "oauth_code",
-            "scopes": granted_scopes,
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "iat": now_sec,
-            "exp": now_sec + 600,
-        }
-        encoded_code = jwt.encode(
-            code_payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm
-        )
-        code_record = RefreshToken(
-            user_id=auth.user_id,
-            jti=jti,
-            expires_at=(now_sec + 600) * 1000,
-            is_revoked=False,
-            created_at=now,
-        )
-        db.add(code_record)
-        await db.commit()
-
-        query_params: dict[str, str] = {"code": encoded_code}
-        if state:
-            query_params["state"] = state
-        sep = "&" if "?" in redirect_uri else "?"
-        return RedirectResponse(
-            url=f"{redirect_uri}{sep}{urlencode(query_params)}",
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    # Interactive browser consent screen that uses the active web session or PAT input
     safe_client = html.escape(client_id)
     safe_redirect = html.escape(redirect_uri)
-    safe_scopes = ", ".join(html.escape(s) for s in granted_scopes)
+    safe_scopes = ", ".join(html.escape(s) for s in requested_scopes)
+    safe_response_type = html.escape(response_type)
+    safe_scope_raw = html.escape(scope)
+    safe_state = html.escape(state)
+    safe_csrf = html.escape(csrf_token)
+    safe_pkce_c = html.escape(pkce_challenge or "")
+    safe_pkce_m = html.escape(pkce_method or "")
+    token_input_hint = (
+        '<p class="hint">Signed in via active browser session. Click Authorize to approve.</p>'
+        if has_session_cookie
+        else '<input name="token" type="password" autocomplete="off" '
+        'placeholder="Session Token or paw_pat_... token" required />'
+    )
     consent_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -873,6 +1122,7 @@ async def oauth2_authorize_endpoint(
     }}
     h1 {{ margin: 0 0 8px; font-size: 20px; }}
     p {{ margin: 0 0 16px; color: var(--muted); font-size: 14px; line-height: 1.5; }}
+    .hint {{ color: #7ee787; font-size: 13px; }}
     .meta {{
       background: rgba(255,255,255,0.04);
       border-radius: 12px;
@@ -904,7 +1154,6 @@ async def oauth2_authorize_endpoint(
       font-size: 14px;
       cursor: pointer;
     }}
-    .err {{ color: #ff7b72; font-size: 13px; margin-top: 10px; display: none; }}
   </style>
 </head>
 <body>
@@ -916,56 +1165,155 @@ async def oauth2_authorize_endpoint(
       <div><strong>Redirect URI:</strong> {safe_redirect}</div>
       <div><strong>Scopes:</strong> {safe_scopes}</div>
     </div>
-    <input id="tokenInput" type="password" placeholder="Session Token or paw_pat_... token" />
-    <button id="authBtn" type="button">Authorize Integration</button>
-    <div id="errBox" class="err">Please sign in to the dashboard first or paste a valid token.</div>
+    <form method="post" action="/oauth2/authorize">
+      <input type="hidden" name="csrf_token" value="{safe_csrf}" />
+      <input type="hidden" name="response_type" value="{safe_response_type}" />
+      <input type="hidden" name="client_id" value="{safe_client}" />
+      <input type="hidden" name="redirect_uri" value="{safe_redirect}" />
+      <input type="hidden" name="scope" value="{safe_scope_raw}" />
+      <input type="hidden" name="state" value="{safe_state}" />
+      <input type="hidden" name="code_challenge" value="{safe_pkce_c}" />
+      <input type="hidden" name="code_challenge_method" value="{safe_pkce_m}" />
+      {token_input_hint}
+      <button type="submit">Authorize Integration</button>
+    </form>
   </div>
-  <script>
-    (function() {{
-      var stored = localStorage.getItem('pawsitive_access_token')
-        || sessionStorage.getItem('hp_hr_token')
-        || '';
-      var input = document.getElementById('tokenInput');
-      if (stored) {{
-        input.value = stored;
-      }}
-      document.getElementById('authBtn').addEventListener('click', function() {{
-        var tok = input.value.trim();
-        if (!tok) {{
-          document.getElementById('errBox').style.display = 'block';
-          return;
-        }}
-        var url = new URL(window.location.href);
-        url.searchParams.set('access_token', tok);
-        window.location.replace(url.toString());
-      }});
-    }})();
-  </script>
 </body>
 </html>"""
-    return HTMLResponse(content=consent_html, status_code=status.HTTP_200_OK)
+    settings = get_settings()
+    secure = (
+        settings.environment == "production"
+        or request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    html_res = HTMLResponse(
+        content=consent_html,
+        status_code=status.HTTP_200_OK,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    html_res.set_cookie(
+        key=_CONSENT_CSRF_COOKIE,
+        value=csrf_nonce,
+        max_age=600,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/oauth2/authorize",
+    )
+    return html_res
 
 
-@router.post("/oauth2/token")
+@router.post("/oauth2/authorize", response_model=None)
+async def oauth2_authorize_post_endpoint(
+    request: Request,
+    csrf_token: str = Form(...),
+    response_type: str = Form(default="token"),
+    client_id: str = Form(default="telemetry-client"),
+    redirect_uri: str = Form(default="http://localhost:7385/"),
+    scope: str = Form(default="data:heart_rate:read data:statistics:read"),
+    state: str = Form(default=""),
+    code_challenge: str | None = Form(default=None),
+    code_challenge_method: str | None = Form(default=None),
+    token: str | None = Form(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Process POST OAuth2 consent form with CSRF token + double-submit cookie verification."""
+    if response_type not in ("token", "code"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported response_type. Expected 'token' or 'code'.",
+        )
+
+    AuthService.validate_redirect_uri(redirect_uri)
+    pkce_challenge, pkce_method = _validate_pkce_params(
+        code_challenge or None, code_challenge_method or None
+    )
+
+    cookie_nonce = request.cookies.get(_CONSENT_CSRF_COOKIE)
+    if not cookie_nonce:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing OAuth2 consent CSRF cookie",
+        )
+    try:
+        csrf_payload = decode_jwt_token(csrf_token)
+    except jwt.PyJWTError as err:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired OAuth2 consent CSRF token",
+        ) from err
+
+    if (
+        csrf_payload.get("type") != "oauth2_consent_csrf"
+        or not hmac.compare_digest(str(csrf_payload.get("nonce", "")), cookie_nonce)
+        or csrf_payload.get("client_id") != client_id
+        or csrf_payload.get("redirect_uri") != redirect_uri
+        or csrf_payload.get("scope") != scope
+        or csrf_payload.get("response_type") != response_type
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="OAuth2 consent CSRF verification failed",
+        )
+
+    raw_token: str | None = None
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        raw_token = auth_header.removeprefix("Bearer ").strip()
+    elif request.cookies.get(ACCESS_COOKIE_NAME):
+        raw_token = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
+    elif token and token.strip():
+        raw_token = token.strip()
+
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required to approve OAuth2 consent",
+        )
+
+    auth = await authenticate_token_string(raw_token, db)
+    requested_scopes = _parse_oauth_scopes(scope)
+    redirect_res = await _issue_oauth2_authorization_redirect(
+        auth=auth,
+        response_type=response_type,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        requested_scopes=requested_scopes,
+        state=state,
+        code_challenge=pkce_challenge,
+        code_challenge_method=pkce_method,
+        db=db,
+    )
+    redirect_res.delete_cookie(key=_CONSENT_CSRF_COOKIE, path="/oauth2/authorize")
+    return redirect_res
+
+
+@router.post(
+    "/oauth2/token",
+    dependencies=[Depends(rate_limit_ip("oauth2_token", limit=60, window_seconds=60))],
+)
 async def oauth2_token_endpoint(
+    response: Response,
     grant_type: str | None = Form(default=None),
     code: str | None = Form(default=None),
     refresh_token: str | None = Form(default=None),
     client_id: str | None = Form(default=None),
+    redirect_uri: str | None = Form(default=None),
+    code_verifier: str | None = Form(default=None),
     payload: dict[str, Any] | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """OAuth2 Token Exchange Endpoint supporting authorization_code and refresh_token grants."""
-    resolved_grant = grant_type or (payload.get("grant_type") if isinstance(payload, dict) else "")
-    resolved_code = code or (payload.get("code") if isinstance(payload, dict) else None)
-    resolved_refresh = refresh_token or (
-        payload.get("refresh_token") if isinstance(payload, dict) else None
-    )
-    resolved_client = (
-        client_id
-        or (payload.get("client_id") if isinstance(payload, dict) else None)
-        or "oauth2-client"
-    )
+    """OAuth2 Token Exchange Endpoint supporting authorization_code (with PKCE) & refresh_token."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    body_dict = payload if isinstance(payload, dict) else {}
+    resolved_grant = grant_type or body_dict.get("grant_type") or ""
+    resolved_code = code or body_dict.get("code")
+    resolved_refresh = refresh_token or body_dict.get("refresh_token")
+    resolved_client = client_id or body_dict.get("client_id")
+    resolved_redirect = redirect_uri or body_dict.get("redirect_uri")
+    resolved_verifier = code_verifier or body_dict.get("code_verifier")
 
     if resolved_grant == "authorization_code":
         if not resolved_code:
@@ -974,7 +1322,7 @@ async def oauth2_token_endpoint(
                 detail="Missing authorization code",
             )
         try:
-            decoded = decode_jwt_token(resolved_code)
+            decoded = decode_jwt_token(str(resolved_code))
         except jwt.PyJWTError as err:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -987,19 +1335,32 @@ async def oauth2_token_endpoint(
                 detail="Invalid authorization code type",
             )
 
-        jti = str(decoded.get("jti", ""))
-        user_id = str(decoded.get("sub", ""))
-        stmt = select(RefreshToken).where(RefreshToken.jti == jti)
-        stored_code = (await db.execute(stmt)).scalar_one_or_none()
-        if stored_code is None or stored_code.is_revoked or stored_code.expires_at < now_ms():
+        expected_client = str(decoded.get("client_id", ""))
+        if not resolved_client or str(resolved_client) != expected_client:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Authorization code has already been used or expired",
+                detail="client_id does not match authorization code",
             )
 
-        # Mark code as consumed (single-use)
-        stored_code.is_revoked = True
-        stored_code.revoked_at = now_ms()
+        expected_redirect = str(decoded.get("redirect_uri", ""))
+        if expected_redirect and str(resolved_redirect or "") != expected_redirect:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="redirect_uri does not match authorization code",
+            )
+
+        expected_challenge = decoded.get("code_challenge")
+        if expected_challenge:
+            challenge_method = str(decoded.get("code_challenge_method", "S256"))
+            if not _verify_pkce_verifier(
+                str(resolved_verifier) if resolved_verifier else None,
+                str(expected_challenge),
+                challenge_method,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or missing PKCE code_verifier",
+                )
 
         raw_scopes = decoded.get("scopes")
         scopes = (
@@ -1007,37 +1368,13 @@ async def oauth2_token_endpoint(
             if isinstance(raw_scopes, list)
             else _parse_oauth_scopes("")
         )
-        raw_pat, prefix, token_hash = generate_api_token()
-        now = now_ms()
-        api_token = ApiToken(
-            user_id=user_id,
-            name=f"OAuth2 Code ({str(resolved_client)[:32]})",
-            token_prefix=prefix,
-            token_hash=token_hash,
+        return await AuthService.exchange_oauth2_auth_code(
+            db=db,
+            jti=str(decoded.get("jti", "")),
+            user_id=str(decoded.get("sub", "")),
+            expected_client=expected_client,
             scopes=scopes,
-            expires_at=now + (365 * 86400 * 1000),
-            is_revoked=False,
-            created_at=now,
         )
-        db.add(api_token)
-
-        new_refresh, refresh_jti, refresh_exp_ms = create_refresh_token(subject=user_id)
-        db_refresh = RefreshToken(
-            user_id=user_id,
-            jti=refresh_jti,
-            expires_at=refresh_exp_ms,
-            is_revoked=False,
-            created_at=now,
-        )
-        db.add(db_refresh)
-        await db.commit()
-
-        return {
-            "access_token": raw_pat,
-            "refresh_token": new_refresh,
-            "expires_in": 31536000,
-            "token_type": "bearer",
-        }
 
     if resolved_grant == "refresh_token":
         if not resolved_refresh:
@@ -1045,7 +1382,7 @@ async def oauth2_token_endpoint(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Missing refresh_token",
             )
-        rotated = await AuthService.refresh_user_tokens(db=db, refresh_token=resolved_refresh)
+        rotated = await AuthService.refresh_user_tokens(db=db, refresh_token=str(resolved_refresh))
         return {
             "access_token": rotated.access_token,
             "refresh_token": rotated.refresh_token,
@@ -1086,38 +1423,9 @@ async def revoke_oauth_token(
         else:
             return {"status": "ok"}
 
-    if raw_token.startswith(API_TOKEN_PREFIX):
-        token_hash = hash_api_token(raw_token)
-        stmt = select(ApiToken).where(ApiToken.token_hash == token_hash)
-        token_row = (await db.execute(stmt)).scalar_one_or_none()
-        if token_row is not None:
-            if auth_ctx and auth_ctx.user_id != token_row.user_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cannot revoke token belonging to another user",
-                )
-            token_row.is_revoked = True
-            await db.commit()
-            invalidate_api_token_cache(token_hash)
-        return {"status": "ok"}
-
-    try:
-        decoded = decode_jwt_token(raw_token)
-        jti = decoded.get("jti")
-        sub = decoded.get("sub")
-        if auth_ctx and sub and auth_ctx.user_id != str(sub):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot revoke token belonging to another user",
-            )
-        if jti:
-            stmt = select(RefreshToken).where(RefreshToken.jti == jti)
-            rt_row = (await db.execute(stmt)).scalar_one_or_none()
-            if rt_row is not None:
-                rt_row.is_revoked = True
-                rt_row.revoked_at = now_ms()
-                await db.commit()
-    except (jwt.PyJWTError, ValueError):
-        pass
-
+    await AuthService.revoke_oauth2_token(
+        db=db,
+        raw_token=str(raw_token),
+        caller_user_id=auth_ctx.user_id if auth_ctx else None,
+    )
     return {"status": "ok"}

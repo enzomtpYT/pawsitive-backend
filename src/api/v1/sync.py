@@ -57,11 +57,23 @@ async def pull_unified_state(
         le=253402300799000,
         description="Pull all entities modified since epoch ms",
     ),
+    cursor: str | None = Query(
+        default=None,
+        description="Opaque pagination cursor returned by a previous paginated pull",
+    ),
+    limit: int | None = Query(
+        default=None,
+        ge=1,
+        le=5000,
+        description="Optional max entries per page (omit for full pull)",
+    ),
     auth: AuthContext = Depends(require_scope("sync:read")),
     db: AsyncSession = Depends(get_db),
 ) -> UnifiedSyncPullResponse:
     """Unified LWW pull for entries, categories, custom tags, palettes, reminders & settings."""
-    return await SyncService.pull_unified(db=db, user_id=auth.user_id, since=since)
+    return await SyncService.pull_unified(
+        db=db, user_id=auth.user_id, since=since, cursor=cursor, limit=limit
+    )
 
 
 @router.get("/status", response_model=SyncStatusResponse)

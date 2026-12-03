@@ -1,10 +1,8 @@
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import AuthContext, require_scope
 from src.core.database import get_db
-from src.models.e2ee import E2eeSlotModel
 from src.schemas.e2ee import E2eeRegistryRequest, E2eeRegistryResponse
 from src.services.e2ee_service import E2eeService
 
@@ -29,20 +27,26 @@ async def put_registry(
 ) -> E2eeRegistryResponse:
     """Upsert wrapped-key slots. Values are stored verbatim; only clients can decrypt."""
     return await E2eeService.write_registry(
-        db=db, user_id=auth.user_id, payload=payload, force_reset=force_reset
+        db=db,
+        user_id=auth.user_id,
+        payload=payload,
+        force_reset=force_reset,
+        is_interactive_jwt=auth.is_interactive_jwt,
     )
 
 
 @router.delete("/slots/{slot}", response_model=E2eeRegistryResponse)
 async def delete_slot(
     slot: str,
+    force_reset: bool = Query(default=False),
     auth: AuthContext = Depends(require_scope("e2ee:write")),
     db: AsyncSession = Depends(get_db),
 ) -> E2eeRegistryResponse:
-    """Remove one vault slot (device unenrolment or full vault teardown)."""
-    stmt = delete(E2eeSlotModel).where(
-        E2eeSlotModel.user_id == auth.user_id, E2eeSlotModel.slot == slot
+    """Remove one vault slot (device unenrolment or interactive vault teardown)."""
+    return await E2eeService.delete_slot(
+        db=db,
+        user_id=auth.user_id,
+        slot=slot,
+        force_reset=force_reset,
+        is_interactive_jwt=auth.is_interactive_jwt,
     )
-    await db.execute(stmt)
-    await db.commit()
-    return await E2eeService.read_registry(db=db, user_id=auth.user_id)

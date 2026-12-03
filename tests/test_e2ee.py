@@ -205,7 +205,8 @@ def test_plaintext_pushes_dropped_while_vault_enabled(
         headers=auth_headers,
     )
     assert res.status_code == 200
-    assert set(res.json()["synced_ids"]) == {"entry-enc-2", "entry-plain-3"}
+    assert res.json()["synced_ids"] == []
+    assert set(res.json()["rejected_ids"]) == {"entry-enc-2", "entry-plain-3"}
 
     pulled = client.get("/api/v1/sync/entries/pull?since=0", headers=auth_headers).json()["entries"]
     by_date = {e["date"]: e for e in pulled}

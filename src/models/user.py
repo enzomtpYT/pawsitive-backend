@@ -12,9 +12,10 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
-    email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    email: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
     username: Mapped[str] = mapped_column(String(128), nullable=False)
     avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    token_valid_after: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
 
@@ -48,7 +49,7 @@ class ApiToken(Base):
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     token_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
-    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     scopes: Mapped[list[str]] = mapped_column(
         JSONVariant, default=lambda: list(DEFAULT_SCOPES), nullable=False
     )
@@ -72,6 +73,9 @@ class RefreshToken(Base):
         String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     jti: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    scopes: Mapped[list[str] | None] = mapped_column(JSONVariant, nullable=True)
+    client_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    token_class: Mapped[str] = mapped_column(String(32), default="interactive", nullable=False)
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     is_revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

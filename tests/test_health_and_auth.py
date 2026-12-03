@@ -7,7 +7,7 @@ def test_health_endpoints(client: TestClient) -> None:
     data = res.json()
     assert data["status"] == "healthy"
     assert data["database"] == "connected"
-    assert data["version"] == "1.2.0"
+    assert data["version"] == "1.3.0"
     assert data["protocol_version"] == 1
     assert data["min_client_version"] == "1.0.0"
     if "features" in data:
@@ -38,7 +38,7 @@ def test_oauth_authorize_urls(client: TestClient) -> None:
     assert voidauth_res.status_code == 200
     v_data = voidauth_res.json()
     assert v_data["provider"] == "voidauth"
-    assert "auth.enzomtp.party/oidc/auth" in v_data["authorization_url"]
+    assert "/oidc/auth" in v_data["authorization_url"]
     assert "code_challenge=test_challenge_123" in v_data["authorization_url"]
 
 

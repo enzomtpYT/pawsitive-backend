@@ -8,7 +8,7 @@ from src.models.heart_rate import DEFAULT_WIDGET_META_ID
 class HeartRateData(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    heart_rate: int = Field(gt=0, description="Heart rate in beats per minute")
+    heart_rate: int = Field(ge=1, le=300, description="Heart rate in beats per minute")
 
 
 class HeartRateSample(BaseModel):
@@ -55,6 +55,17 @@ class TelemetryWriteData(BaseModel):
     battery: int | float | None = Field(
         default=None, description="Battery percentage alias (0-100)"
     )
+    rr_intervals_ms: list[float] | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional beat-to-beat RR intervals in ms (250..2500)",
+    )
+    hrv_rmssd: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=300.0,
+        description="Optional HRV RMSSD in milliseconds (1..300)",
+    )
 
 
 class HeartRateWriteRequest(BaseModel):
@@ -62,11 +73,62 @@ class HeartRateWriteRequest(BaseModel):
         default=None, description="Unix timestamp in milliseconds or ISO-8601 string"
     )
     data: TelemetryWriteData
+    rr_intervals_ms: list[float] | None = Field(default=None, max_length=120)
+    hrv_rmssd: float | None = Field(default=None, ge=1.0, le=300.0)
+
+
+class BatchTelemetryItem(BaseModel):
+    """Accepts either nested {measured_at, data: {heart_rate, battery}} or flat shorthand."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    measured_at: int | str | None = Field(
+        default=None, description="Unix timestamp in milliseconds or ISO-8601 string"
+    )
+    data: TelemetryWriteData | None = None
+    heart_rate: int | float | None = None
+    bpm: int | float | None = None
+    battery: int | float | None = None
+    battery_percent: int | float | None = None
+    battery_level: dict[str, Any] | int | None = None
+    rr_intervals_ms: list[float] | None = None
+    hrv_rmssd: float | None = None
+
+
+class BatchTelemetryRequest(BaseModel):
+    samples: list[BatchTelemetryItem] = Field(..., min_length=1, max_length=500)
+
+
+class BatchTelemetryResponse(BaseModel):
+    status: str = "ok"
+    accepted: int
+    rejected: int
+
+
+class IntradayHeartRatePoint(BaseModel):
+    bucket_start_ms: int
+    min_bpm: int
+    avg_bpm: float
+    max_bpm: int
+    sample_count: int
+
+
+class IntradayHeartRateResponse(BaseModel):
+    bucket: str
+    from_ms: int
+    to_ms: int
+    points: list[IntradayHeartRatePoint]
 
 
 class WatchPairInitResponse(BaseModel):
     code: str = Field(description="6-digit pairing code")
+    device_secret: str = Field(description="RFC 8628 high-entropy device secret bound to code")
     expires_in: int = Field(description="Seconds until pairing code expires")
+
+
+class WatchPairPollRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+    device_secret: str = Field(min_length=16, max_length=128)
 
 
 class WatchPairPollResponse(BaseModel):
@@ -76,8 +138,13 @@ class WatchPairPollResponse(BaseModel):
 
 
 class WatchPairApproveRequest(BaseModel):
-    code: str = Field(min_length=6, max_length=6, description="6-digit pairing code shown on watch")
-    device_name: str = Field(default="Wear OS Watch", max_length=64)
+    code: str = Field(
+        min_length=6,
+        max_length=6,
+        pattern=r"^\d{6}$",
+        description="6-digit pairing code shown on watch",
+    )
+    device_name: str = Field(default="Wear OS Watch", min_length=1, max_length=64)
 
 
 class HeartRateStatisticsResponse(BaseModel):
@@ -99,6 +166,9 @@ class DailyHeartRatePoint(BaseModel):
     zone_light_min: float = Field(description="Minutes spent between 95 and 119 BPM")
     zone_cardio_min: float = Field(description="Minutes spent between 120 and 144 BPM")
     zone_peak_min: float = Field(description="Minutes spent at or above 145 BPM")
+    avg_hrv_rmssd: float | None = Field(
+        default=None, description="Daily mean HRV RMSSD in ms when RR/HRV samples exist"
+    )
 
 
 class DailyHeartRateHistoryResponse(BaseModel):
@@ -122,6 +192,7 @@ class WidgetEntitySchema(BaseModel):
     meta_id: str = DEFAULT_WIDGET_META_ID
     configuration: dict[str, Any] = Field(default_factory=dict)
     name: str
+    share_token: str | None = None
     premium: bool = False
 
 
