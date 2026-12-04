@@ -1,10 +1,12 @@
-from typing import Any
+import re
+from collections.abc import Callable
+from typing import Any, Literal
 from urllib.parse import urlencode, urlparse
 
 import httpx
 import jwt
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
@@ -17,12 +19,21 @@ from src.core.security import (
     create_refresh_token,
     decode_jwt_token,
     generate_api_token,
+    generate_device_code,
+    generate_device_user_code,
     hash_api_token,
     now_ms,
     verify_oauth_state_token,
 )
 from src.models.entry import EntryAudioModel, EntryPhotoModel
-from src.models.user import ApiToken, OAuthAccount, RefreshToken, User, UserSettings
+from src.models.user import (
+    ApiToken,
+    OAuthAccount,
+    OAuthDeviceCode,
+    RefreshToken,
+    User,
+    UserSettings,
+)
 from src.schemas.auth import (
     ApiTokenCreatedResponse,
     ApiTokenCreateRequest,
@@ -85,6 +96,25 @@ VALID_API_SCOPES: set[str] = {
 }
 
 
+_CUSTOM_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
+_BLOCKED_CUSTOM_SCHEMES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "javascript",
+        "data",
+        "file",
+        "vbscript",
+        "blob",
+        "about",
+        "ws",
+        "wss",
+    }
+)
+_DEVICE_CODE_TTL_SECONDS = 600
+_DEVICE_CODE_INTERVAL_SECONDS = 5
+
+
 class AuthService:
     @staticmethod
     def get_allowed_redirect_hosts() -> set[str]:
@@ -113,21 +143,47 @@ class AuthService:
 
     @staticmethod
     def validate_redirect_uri(redirect_uri: str) -> str:
-        parsed = urlparse(redirect_uri)
-        if parsed.scheme == "pawsitive" and parsed.netloc:
-            return redirect_uri
-        allowed_hosts = AuthService.get_allowed_redirect_hosts()
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or not parsed.hostname
-            or parsed.hostname.lower() not in allowed_hosts
+        if not redirect_uri or any(
+            ch.isspace() or ch in "\\#" or ord(ch) < 32 or ord(ch) == 127 for ch in redirect_uri
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid or unauthorized redirect_uri",
             )
-        return redirect_uri
+        parsed = urlparse(redirect_uri)
+        scheme = (parsed.scheme or "").lower()
+        if not scheme:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or unauthorized redirect_uri",
+            )
+
+        if scheme in ("http", "https"):
+            allowed_hosts = AuthService.get_allowed_redirect_hosts()
+            if (
+                not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.hostname.lower() not in allowed_hosts
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid or unauthorized redirect_uri",
+                )
+            return redirect_uri
+
+        if (
+            scheme not in _BLOCKED_CUSTOM_SCHEMES
+            and _CUSTOM_SCHEME_RE.match(scheme)
+            and (bool(parsed.netloc.strip()) or bool(parsed.path.strip("/")))
+        ):
+            return redirect_uri
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or unauthorized redirect_uri",
+        )
 
     @staticmethod
     def build_oauth_authorize_url(
@@ -1006,7 +1062,9 @@ class AuthService:
         user_id: str,
         client_id: str,
         granted_scopes: list[str],
-    ) -> str:
+    ) -> tuple[str, int]:
+        settings = get_settings()
+        ttl_seconds = max(60, int(settings.oauth2_implicit_token_ttl_seconds))
         now = now_ms()
         raw_pat, prefix, token_hash = generate_api_token()
         api_token = ApiToken(
@@ -1015,7 +1073,7 @@ class AuthService:
             token_prefix=prefix,
             token_hash=token_hash,
             scopes=granted_scopes,
-            expires_at=now + (3600 * 1000),
+            expires_at=now + (ttl_seconds * 1000),
             is_revoked=False,
             created_at=now,
         )
@@ -1024,9 +1082,242 @@ class AuthService:
         log_security_audit(
             "oauth2_implicit_token_issued",
             user_id=user_id,
-            detail={"client_id": client_id[:32], "scopes": granted_scopes},
+            detail={
+                "client_id": client_id[:32],
+                "scopes": granted_scopes,
+                "expires_in": ttl_seconds,
+            },
         )
-        return raw_pat
+        return raw_pat, ttl_seconds
+
+    @staticmethod
+    def normalize_device_user_code(raw_user_code: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_user_code.strip().upper())
+        if len(cleaned) == 8:
+            return f"{cleaned[:4]}-{cleaned[4:]}"
+        return raw_user_code.strip().upper()
+
+    @staticmethod
+    async def create_device_authorization(
+        db: AsyncSession,
+        client_id: str,
+        scopes: list[str],
+        base_origin: str,
+    ) -> dict[str, Any]:
+        now = now_ms()
+        expires_at = now + (_DEVICE_CODE_TTL_SECONDS * 1000)
+        raw_device_code, device_code_hash = generate_device_code()
+
+        user_code = ""
+        for _ in range(10):
+            candidate = generate_device_user_code()
+            existing = (
+                await db.execute(
+                    select(OAuthDeviceCode.id).where(OAuthDeviceCode.user_code == candidate)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                user_code = candidate
+                break
+        if not user_code:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to allocate a unique device user code",
+            )
+
+        row = OAuthDeviceCode(
+            device_code_hash=device_code_hash,
+            user_code=user_code,
+            client_id=client_id[:128],
+            scopes=list(scopes),
+            status="pending",
+            user_id=None,
+            expires_at=expires_at,
+            interval=_DEVICE_CODE_INTERVAL_SECONDS,
+            last_polled_at=None,
+            created_at=now,
+        )
+        db.add(row)
+        await db.commit()
+
+        clean_origin = base_origin.rstrip("/")
+        verification_uri = f"{clean_origin}/oauth2/device"
+        verification_uri_complete = f"{verification_uri}?{urlencode({'user_code': user_code})}"
+        return {
+            "device_code": raw_device_code,
+            "user_code": user_code,
+            "verification_uri": verification_uri,
+            "verification_uri_complete": verification_uri_complete,
+            "expires_in": _DEVICE_CODE_TTL_SECONDS,
+            "interval": _DEVICE_CODE_INTERVAL_SECONDS,
+        }
+
+    @staticmethod
+    async def get_device_code_by_user_code(
+        db: AsyncSession,
+        user_code: str,
+    ) -> OAuthDeviceCode | None:
+        normalized = AuthService.normalize_device_user_code(user_code)
+        if not normalized:
+            return None
+        stmt = select(OAuthDeviceCode).where(OAuthDeviceCode.user_code == normalized)
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def decide_device_authorization(
+        db: AsyncSession,
+        user_code: str,
+        user_id: str,
+        caller_has_scope: Callable[[str], bool],
+        action: Literal["approve", "deny"],
+    ) -> OAuthDeviceCode:
+        row = await AuthService.get_device_code_by_user_code(db, user_code)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Device authorization code not found",
+            )
+        if row.expires_at < now_ms():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Device authorization code has expired",
+            )
+        if row.status != "pending":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Device authorization code is already {row.status}",
+            )
+
+        if action == "deny":
+            row.status = "denied"
+            row.user_id = user_id
+            await db.commit()
+            await db.refresh(row)
+            log_security_audit(
+                "oauth2_device_denied",
+                user_id=user_id,
+                detail={"client_id": row.client_id[:32]},
+            )
+            return row
+
+        granted_scopes = [s for s in row.scopes if caller_has_scope(s) and s != "*"]
+        if not granted_scopes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No permitted scopes were granted from the requested set.",
+            )
+
+        row.scopes = granted_scopes
+        row.user_id = user_id
+        row.status = "approved"
+        await db.commit()
+        await db.refresh(row)
+        log_security_audit(
+            "oauth2_device_approved",
+            user_id=user_id,
+            detail={"client_id": row.client_id[:32], "scopes": granted_scopes},
+        )
+        return row
+
+    @staticmethod
+    async def poll_device_token(
+        db: AsyncSession,
+        device_code: str,
+        client_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        code_hash = hash_api_token(device_code)
+        stmt = select(OAuthDeviceCode).where(OAuthDeviceCode.device_code_hash == code_hash)
+        row = (await db.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {"error": "invalid_grant", "error_description": "invalid device code"},
+            )
+        if client_id and row.client_id != client_id:
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {
+                    "error": "invalid_grant",
+                    "error_description": "client_id does not match device code",
+                },
+            )
+
+        now = now_ms()
+        if row.status == "consumed":
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {"error": "invalid_grant", "error_description": "access token already issued"},
+            )
+        if row.status == "denied":
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {"error": "invalid_grant", "error_description": "user didn't grant access"},
+            )
+        if row.expires_at < now:
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {"error": "expired_token", "error_description": "device code expired"},
+            )
+        if row.status == "pending":
+            row.last_polled_at = now
+            await db.commit()
+            return (
+                status.HTTP_400_BAD_REQUEST,
+                {"error": "authorization_pending", "error_description": "authorization pending"},
+            )
+
+        if row.status == "approved" and row.user_id:
+            # Atomic single-use transition prevents double-minting under concurrent polls
+            consume_res = await db.execute(
+                update(OAuthDeviceCode)
+                .where(OAuthDeviceCode.id == row.id, OAuthDeviceCode.status == "approved")
+                .values(status="consumed", last_polled_at=now)
+            )
+            if int(getattr(consume_res, "rowcount", 0) or 0) != 1:
+                await db.rollback()
+                return (
+                    status.HTTP_400_BAD_REQUEST,
+                    {"error": "invalid_grant", "error_description": "access token already issued"},
+                )
+
+            settings = get_settings()
+            ttl_seconds = max(60, int(settings.oauth2_implicit_token_ttl_seconds))
+            raw_pat, prefix, token_hash = generate_api_token()
+            api_token = ApiToken(
+                user_id=row.user_id,
+                name=f"OAuth2 Device ({row.client_id[:32]})",
+                token_prefix=prefix,
+                token_hash=token_hash,
+                scopes=list(row.scopes),
+                expires_at=now + (ttl_seconds * 1000),
+                is_revoked=False,
+                created_at=now,
+            )
+            db.add(api_token)
+            await db.commit()
+            log_security_audit(
+                "oauth2_device_token_issued",
+                user_id=row.user_id,
+                detail={
+                    "client_id": row.client_id[:32],
+                    "scopes": list(row.scopes),
+                    "expires_in": ttl_seconds,
+                },
+            )
+            return (
+                status.HTTP_200_OK,
+                {
+                    "access_token": raw_pat,
+                    "token_type": "bearer",
+                    "expires_in": ttl_seconds,
+                    "scope": " ".join(row.scopes),
+                },
+            )
+
+        return (
+            status.HTTP_400_BAD_REQUEST,
+            {"error": "invalid_grant", "error_description": "invalid device code state"},
+        )
 
     @staticmethod
     async def issue_oauth2_auth_code(

@@ -1,7 +1,7 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.core.database import Base, JSONVariant
@@ -98,3 +98,28 @@ class UserSettings(Base):
     extra_prefs: Mapped[dict[str, Any]] = mapped_column(JSONVariant, default=dict, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
     synced_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)
+
+
+class OAuthDeviceCode(Base):
+    """DB-backed RFC 8628 OAuth2 Device Authorization Grant state."""
+
+    __tablename__ = "oauth_device_codes"
+    __table_args__ = (
+        Index("ix_oauth_device_codes_user_code", "user_code"),
+        Index("ix_oauth_device_codes_expires_at", "expires_at"),
+        Index("ix_oauth_device_codes_user_id", "user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
+    device_code_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    user_code: Mapped[str] = mapped_column(String(16), unique=True, nullable=False)
+    client_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    user_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    interval: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    last_polled_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ms, nullable=False)

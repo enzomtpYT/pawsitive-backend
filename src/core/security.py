@@ -140,6 +140,7 @@ def create_consent_csrf_token(
     redirect_uri: str,
     scope: str,
     response_type: str,
+    response_mode: str = "fragment",
 ) -> str:
     """Mint a short-lived signed CSRF token for /oauth2/authorize consent approval."""
     settings = get_settings()
@@ -151,12 +152,68 @@ def create_consent_csrf_token(
         "redirect_uri": redirect_uri,
         "scope": scope,
         "response_type": response_type,
+        "response_mode": response_mode,
         "iss": settings.jwt_issuer,
         "aud": settings.jwt_audience,
         "iat": now_sec,
         "exp": now_sec + 600,
     }
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def create_device_csrf_token(nonce: str) -> str:
+    """Mint a short-lived signed CSRF token for /oauth2/device verification approval."""
+    settings = get_settings()
+    now_sec = int(time.time())
+    payload: dict[str, Any] = {
+        "type": "oauth2_device_csrf",
+        "nonce": nonce,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "iat": now_sec,
+        "exp": now_sec + 600,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def create_oauth2_consent_session_token(
+    subject: str,
+    scopes: list[str],
+    token_class: str = "api_token",
+    expires_delta_seconds: int = 30 * 86400,
+) -> str:
+    """Mint a scoped OAuth2 consent-only browser session JWT (rejected by diary/admin APIs)."""
+    settings = get_settings()
+    now_sec = int(time.time())
+    ttl = max(60, min(expires_delta_seconds, 30 * 86400))
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "jti": uuid.uuid4().hex,
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "type": "oauth2_consent_session",
+        "token_class": token_class,
+        "scopes": list(scopes),
+        "iat": now_sec,
+        "iat_ms": now_ms(),
+        "exp": now_sec + ttl,
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+_DEVICE_USER_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def generate_device_user_code() -> str:
+    """Generate a human-readable RFC 8628 user code formatted as XXXX-XXXX."""
+    chars = "".join(secrets.choice(_DEVICE_USER_CODE_ALPHABET) for _ in range(8))
+    return f"{chars[:4]}-{chars[4:]}"
+
+
+def generate_device_code() -> tuple[str, str]:
+    """Generate a high-entropy RFC 8628 device_code and its SHA-256 hex digest."""
+    raw_code = secrets.token_urlsafe(32)
+    return raw_code, hash_api_token(raw_code)
 
 
 def decode_jwt_token(token: str) -> dict[str, Any]:

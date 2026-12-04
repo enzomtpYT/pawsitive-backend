@@ -208,6 +208,19 @@ def _ensure_column_migrations(sync_conn: Connection) -> None:
                 text("ALTER TABLE telemetry_widgets ADD COLUMN share_token VARCHAR(128)")
             )
 
+    if "oauth_device_codes" in tables:
+        cols = {c["name"] for c in inspector.get_columns("oauth_device_codes")}
+        if "last_polled_at" not in cols:
+            sync_conn.execute(
+                text("ALTER TABLE oauth_device_codes ADD COLUMN last_polled_at BIGINT")
+            )
+        if "interval" not in cols:
+            sync_conn.execute(
+                text(
+                    "ALTER TABLE oauth_device_codes ADD COLUMN interval INTEGER NOT NULL DEFAULT 5"
+                )
+            )
+
     # Idempotent column-type & index optimizations on PostgreSQL upgrades
     if is_pg:
         for tbl, col in (

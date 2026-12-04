@@ -6,18 +6,20 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.api.deps import TelemetryHTTPException
 from src.api.v1 import api_v1_router
 from src.core.config import get_settings
 from src.core.database import dispose_engine, get_engine, init_db
 from src.core.logging import configure_logging, request_id_var
 from src.services.heart_rate_service import HeartRateService
 from src.services.janitor_service import JanitorService
+from src.services.rate_limit_service import rate_limit_ip
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 logger = logging.getLogger("pawsitive.http")
@@ -76,6 +78,21 @@ def create_app() -> FastAPI:
         ],
     )
     application.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @application.exception_handler(TelemetryHTTPException)
+    async def telemetry_http_exception_handler(
+        _request: Request,
+        exc: TelemetryHTTPException,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.detail,
+                "error_code": exc.error_code,
+                "error_message": exc.error_message,
+            },
+            headers=exc.headers,
+        )
 
     @application.middleware("http")
     async def request_id_and_security_headers_middleware(
@@ -137,6 +154,7 @@ def create_app() -> FastAPI:
             "features": [
                 "oauth2_discord_google",
                 "oauth2_authorization_server",
+                "oauth2_device_flow",
                 "scoped_api_tokens",
                 "entry_sync",
                 "unified_state_sync",
@@ -160,20 +178,52 @@ def create_app() -> FastAPI:
     from src.api.v1.heart_rate import (
         oauth2_authorize_endpoint,
         oauth2_authorize_post_endpoint,
+        oauth2_device_authorization_endpoint,
+        oauth2_device_verify_get_endpoint,
+        oauth2_device_verify_post_endpoint,
         oauth2_token_endpoint,
+        oauth2_ui_script_endpoint,
         revoke_oauth_token,
         stream_real_time_v2,
+        ui_fallback_redirect,
+        ui_integrations_page,
+        widget_short_redirect,
     )
 
+    application.get("/oauth2/assets/oauth-ui.js", include_in_schema=False)(
+        oauth2_ui_script_endpoint
+    )
     application.get("/oauth2/authorize", response_model=None, tags=["Auth"])(
         oauth2_authorize_endpoint
     )
     application.post("/oauth2/authorize", response_model=None, tags=["Auth"])(
         oauth2_authorize_post_endpoint
     )
-    application.post("/oauth2/token", status_code=200, tags=["Auth"])(oauth2_token_endpoint)
+    application.post(
+        "/oauth2/device_authorization",
+        status_code=200,
+        tags=["Auth"],
+        dependencies=[Depends(rate_limit_ip("oauth2_device_auth", limit=30, window_seconds=60))],
+    )(oauth2_device_authorization_endpoint)
+    application.get("/oauth2/device", response_model=None, tags=["Auth"])(
+        oauth2_device_verify_get_endpoint
+    )
+    application.post("/oauth2/device", response_model=None, tags=["Auth"])(
+        oauth2_device_verify_post_endpoint
+    )
+    application.post(
+        "/oauth2/token",
+        status_code=200,
+        response_model=None,
+        tags=["Auth"],
+        dependencies=[Depends(rate_limit_ip("oauth2_token", limit=60, window_seconds=60))],
+    )(oauth2_token_endpoint)
     application.post("/oauth2/revoke", status_code=200, tags=["Auth"])(revoke_oauth_token)
     application.websocket("/api/v2/data/real_time")(stream_real_time_v2)
+
+    application.get("/ui/integrations", include_in_schema=False)(ui_integrations_page)
+    application.get("/ui/{rest:path}", include_in_schema=False)(ui_fallback_redirect)
+    application.get("/widget/{widget_id}", include_in_schema=False)(widget_short_redirect)
 
     static_path = Path(settings.static_dir)
     if not static_path.exists():
@@ -193,7 +243,8 @@ def create_app() -> FastAPI:
             if (
                 clean_path.startswith("api/")
                 or clean_path.startswith("oauth2/")
-                or clean_path in ("api", "oauth2", "health", "docs", "redoc", "openapi.json")
+                or clean_path.startswith("ui/")
+                or clean_path in ("api", "oauth2", "ui", "health", "docs", "redoc", "openapi.json")
             ):
                 raise HTTPException(status_code=404, detail="Not Found")
 

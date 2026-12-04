@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     jwt_audience: str = "pawsitive-api"
     access_token_expire_minutes: int = 30  # 30 minutes (web uses auto-refresh cookie)
     refresh_token_expire_days: int = 30
+    oauth2_implicit_token_ttl_seconds: int = 31536000  # 1 year default for OAuth2 telemetry tokens
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":

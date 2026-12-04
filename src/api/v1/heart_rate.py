@@ -6,7 +6,7 @@ import json
 import secrets
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode
 
 import jwt
@@ -24,12 +24,13 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
     ACCESS_COOKIE_NAME,
     AuthContext,
+    TelemetryHTTPException,
     authenticate_token_string,
     get_db,
     get_telemetry_auth_context,
@@ -40,7 +41,10 @@ from src.core.config import get_settings
 from src.core.database import get_session_factory
 from src.core.security import (
     API_TOKEN_PREFIX,
+    DEFAULT_SCOPES,
     create_consent_csrf_token,
+    create_device_csrf_token,
+    create_oauth2_consent_session_token,
     decode_jwt_token,
     now_ms,
 )
@@ -77,6 +81,9 @@ from src.services.rate_limit_service import get_client_ip, rate_limit_ip
 router = APIRouter(tags=["Telemetry & Heart Rate"])
 
 _CONSENT_CSRF_COOKIE = "pawsitive_oauth2_csrf"
+_DEVICE_CSRF_COOKIE = "pawsitive_oauth2_device_csrf"
+_OAUTH2_SESSION_COOKIE = "pawsitive_oauth2_session"
+_DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
 _WATCH_PAIR_SCOPES = [
     "telemetry:write",
@@ -118,24 +125,27 @@ async def write_heart_rate(
     )
 
     if raw_hr is None and raw_bat is None:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error_code": "6007",
-                "error_message": "error_invalid_write_request",
-            },
+            detail="error_invalid_write_request",
+            error_code="6007",
+            error_message="error_invalid_write_request",
         )
 
     if raw_hr is not None and not auth.has_scope("data:heart_rate:write"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Missing required token scope: 'data:heart_rate:write'",
+            error_code="7011",
+            error_message="error_invalid_scope",
         )
 
     if raw_bat is not None and not auth.has_scope("data:battery_level:write"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Missing required token scope: 'data:battery_level:write'",
+            error_code="7011",
+            error_message="error_invalid_scope",
         )
 
     hr_val = round(raw_hr) if raw_hr is not None else None
@@ -234,14 +244,18 @@ async def write_heart_rate_batch(
         )
 
     if needs_hr_scope and not auth.has_scope("data:heart_rate:write"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Missing required token scope: 'data:heart_rate:write'",
+            error_code="7011",
+            error_message="error_invalid_scope",
         )
     if needs_bat_scope and not auth.has_scope("data:battery_level:write"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Missing required token scope: 'data:battery_level:write'",
+            error_code="7011",
+            error_message="error_invalid_scope",
         )
 
     accepted, rejected = await HeartRateService.record_batch_telemetry(
@@ -369,9 +383,11 @@ async def read_latest_heart_rate(
 ) -> Response:
     """Read the latest recorded heart rate reading for the authenticated user."""
     if response_mode not in ("json", "text_plain_only_heart_rate"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=422,
-            detail={"error_code": "6004", "error_message": "error_invalid_response_mode"},
+            detail="error_invalid_response_mode",
+            error_code="6004",
+            error_message="error_invalid_response_mode",
         )
 
     sample = await HeartRateService.get_latest_sample(auth.user_id, db=db)
@@ -412,9 +428,11 @@ async def read_latest_battery_level(
 ) -> Response:
     """Read the latest recorded battery level of the measuring device."""
     if response_mode not in ("json", "text_plain_only_heart_rate"):
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=422,
-            detail={"error_code": "6004", "error_message": "error_invalid_response_mode"},
+            detail="error_invalid_response_mode",
+            error_code="6004",
+            error_message="error_invalid_response_mode",
         )
 
     sample = await HeartRateService.get_latest_battery(auth.user_id, db=db)
@@ -603,20 +621,42 @@ async def get_public_widget_overlay(
     )
 
 
+async def _deny_websocket(
+    websocket: WebSocket,
+    *,
+    status_code: int,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """Send a pre-accept HTTP JSON denial response when supported by the ASGI server."""
+    if "websocket.http.response" in websocket.scope.get("extensions", {}):
+        await websocket.send_denial_response(
+            JSONResponse(
+                status_code=status_code,
+                content={
+                    "error_code": error_code,
+                    "error_message": error_message,
+                },
+            )
+        )
+    else:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+
+
 async def _resolve_ws_auth(
     websocket: WebSocket,
     access_token: str | None,
     widget_id: str | None,
     widget_token: str | None,
     db: AsyncSession,
-) -> tuple[AuthContext | None, str | None]:
+) -> tuple[AuthContext | None, str | None, str, str]:
     if widget_id:
         found = await HeartRateService.get_widget_by_id(widget_id, db)
         if found is None:
-            return None, None
+            return None, None, "7005", "token_not_found"
         widget_schema, owner_user_id = found
         if not HeartRateService.verify_widget_share_token(widget_schema, widget_token):
-            return None, None
+            return None, None, "7005", "token_not_found"
         return (
             AuthContext(
                 user_id=owner_user_id,
@@ -629,6 +669,8 @@ async def _resolve_ws_auth(
                 token_class="api_token",
             ),
             None,
+            "",
+            "",
         )
 
     raw_token = access_token
@@ -650,13 +692,15 @@ async def _resolve_ws_auth(
                 chosen_subprotocol = first_proto
 
     if not raw_token:
-        return None, None
+        return None, None, "7005", "token_not_found"
 
     try:
         ctx = await authenticate_token_string(raw_token, db)
-        return ctx, chosen_subprotocol
+        return ctx, chosen_subprotocol, "", ""
+    except TelemetryHTTPException as err:
+        return None, None, err.error_code, err.error_message
     except HTTPException:
-        return None, None
+        return None, None, "7005", "token_not_found"
 
 
 @router.websocket("/data/real_time")
@@ -670,18 +714,34 @@ async def stream_real_time_heart_rate(
 ) -> None:
     """Live v1 WebSocket stream of heart rate telemetry (supports read and write)."""
     if types is not None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        await _deny_websocket(
+            websocket,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="6009",
+            error_message="error_types_param_requires_v2_real_time",
+        )
         return
 
     factory = get_session_factory()
     async with factory() as auth_db:
-        auth, subprotocol = await _resolve_ws_auth(
+        auth, subprotocol, err_code, err_msg = await _resolve_ws_auth(
             websocket, access_token, widget_id, token, auth_db
         )
-    if auth is None or (
-        not auth.has_scope("data:heart_rate:read") and not auth.has_scope("data:heart_rate:write")
-    ):
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+    if auth is None:
+        await _deny_websocket(
+            websocket,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            error_code=err_code or "7005",
+            error_message=err_msg or "token_not_found",
+        )
+        return
+    if not auth.has_scope("data:heart_rate:read") and not auth.has_scope("data:heart_rate:write"):
+        await _deny_websocket(
+            websocket,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="6003",
+            error_message="error_invalid_scope",
+        )
         return
 
     await websocket.accept(subprotocol=subprotocol)
@@ -777,7 +837,7 @@ async def stream_real_time_v2(
     """Live v2 WebSocket stream emitting typed heart_rate, battery_level, and ingestion_pause."""
     factory = get_session_factory()
     async with factory() as auth_db:
-        auth, subprotocol = await _resolve_ws_auth(
+        auth, subprotocol, err_code, err_msg = await _resolve_ws_auth(
             websocket, access_token, widget_id, token, auth_db
         )
         active_pause = (
@@ -786,7 +846,12 @@ async def stream_real_time_v2(
             else None
         )
     if auth is None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        await _deny_websocket(
+            websocket,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            error_code=err_code or "7005",
+            error_message=err_msg or "token_not_found",
+        )
         return
 
     requested_types = {t.strip() for t in types.split(",") if t.strip()}
@@ -803,12 +868,22 @@ async def stream_real_time_v2(
         req_scope = type_required_scope.get(t)
         if req_scope is not None:
             if not auth.has_scope(req_scope):
-                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                await _deny_websocket(
+                    websocket,
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    error_code="6003",
+                    error_message="error_invalid_scope",
+                )
                 return
             valid_types.add(t)
 
     if not valid_types:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        await _deny_websocket(
+            websocket,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="6003",
+            error_message="error_invalid_scope",
+        )
         return
 
     await websocket.accept(subprotocol=subprotocol)
@@ -910,6 +985,434 @@ async def get_telemetry_profile(
     )
 
 
+_OAUTH_PAGE_CSS = """
+    :root {
+      color-scheme: dark light;
+      --bg: #0f1419;
+      --card: #182026;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --primary: #58a6ff;
+      --primary-ink: #051626;
+      --danger: #f85149;
+      --success: #7ee787;
+      --border: #30363d;
+      --panel: rgba(255,255,255,0.04);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f6f9;
+        --card: #ffffff;
+        --text: #1f2328;
+        --muted: #59636e;
+        --primary: #0969da;
+        --primary-ink: #ffffff;
+        --danger: #cf222e;
+        --success: #1a7f37;
+        --border: #d0d7de;
+        --panel: rgba(15,23,42,0.04);
+      }
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      padding: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      max-width: 460px;
+      width: 100%;
+      padding: 28px;
+      box-sizing: border-box;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.22);
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 16px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+    .hint { color: var(--success); font-size: 13px; }
+    .warn { color: var(--danger); font-size: 13px; }
+    .meta {
+      background: var(--panel);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+      font-size: 13px;
+    }
+    .meta div { margin-bottom: 6px; word-break: break-all; }
+    .meta div:last-child { margin-bottom: 0; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      margin-bottom: 14px;
+      font-size: 14px;
+    }
+    .code-input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 18px;
+      letter-spacing: 0.14em;
+      text-align: center;
+      text-transform: uppercase;
+    }
+    .token-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: -4px 0 14px;
+      font-size: 13px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .check-row input { width: auto; margin: 0; }
+    details {
+      margin: 10px 0 16px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      font-size: 13px;
+    }
+    details summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+    details[open] summary { margin-bottom: 10px; }
+    .btn-row { display: flex; gap: 10px; }
+    button, .btn-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 12px;
+      border: none;
+      border-radius: 999px;
+      background: var(--primary);
+      color: var(--primary-ink);
+      font-weight: 700;
+      font-size: 14px;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn-secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-danger {
+      background: transparent;
+      color: var(--danger);
+      border: 1px solid var(--danger);
+    }
+    .sso-box {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .sso-box a { color: var(--primary); text-decoration: none; font-weight: 600; }
+    .copy-status { margin-top: 10px; font-size: 13px; color: var(--success); min-height: 18px; }
+"""
+
+_OAUTH_UI_SCRIPT = """(function () {
+  function wireCopyButtons() {
+    var buttons = document.querySelectorAll('[data-copy-target]');
+    buttons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var targetId = btn.getAttribute('data-copy-target');
+        var el = targetId ? document.getElementById(targetId) : null;
+        if (!el) return;
+        var value = 'value' in el ? el.value : (el.textContent || '');
+        var statusEl = document.getElementById('copy-status');
+        var markCopied = function () {
+          var original = btn.getAttribute('data-label') || btn.textContent;
+          btn.setAttribute('data-label', original);
+          btn.textContent = 'Copied!';
+          if (statusEl) statusEl.textContent = 'Access token copied to clipboard.';
+          window.setTimeout(function () {
+            btn.textContent = original;
+          }, 2200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(value).then(markCopied).catch(function () {
+            if (typeof el.select === 'function') {
+              el.select();
+              document.execCommand('copy');
+              markCopied();
+            }
+          });
+        } else if (typeof el.select === 'function') {
+          el.select();
+          document.execCommand('copy');
+          markCopied();
+        }
+      });
+    });
+  }
+
+  function wireUserCodeInputs() {
+    var inputs = document.querySelectorAll('[data-user-code-input]');
+    inputs.forEach(function (input) {
+      input.addEventListener('input', function () {
+        var cleaned = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        if (cleaned.length > 4) {
+          input.value = cleaned.slice(0, 4) + '-' + cleaned.slice(4);
+        } else {
+          input.value = cleaned;
+        }
+      });
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () {
+      wireCopyButtons();
+      wireUserCodeInputs();
+    });
+  } else {
+    wireCopyButtons();
+    wireUserCodeInputs();
+  }
+})();
+"""
+
+
+def _is_secure_request(request: Request) -> bool:
+    settings = get_settings()
+    return (
+        settings.environment == "production"
+        or request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+
+
+def _get_public_origin(request: Request) -> str:
+    raw_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    proto = raw_proto if raw_proto in ("http", "https") else request.url.scheme
+    raw_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    if raw_host and not any(
+        ch.isspace() or ch in "/\\@?#" or ord(ch) < 32 or ord(ch) == 127 for ch in raw_host
+    ):
+        return f"{proto}://{raw_host}"
+    return str(request.base_url).rstrip("/")
+
+
+def _is_truthy_form_flag(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _resolve_consent_session(
+    request: Request,
+    db: AsyncSession,
+) -> AuthContext | None:
+    """Resolve active browser session from ACCESS_COOKIE_NAME or scoped OAuth2 consent cookie."""
+    access_cookie = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
+    if access_cookie:
+        try:
+            return await authenticate_token_string(access_cookie, db)
+        except HTTPException:
+            pass
+
+    consent_cookie = (request.cookies.get(_OAUTH2_SESSION_COOKIE) or "").strip()
+    if not consent_cookie:
+        return None
+    try:
+        payload = decode_jwt_token(consent_cookie)
+    except jwt.PyJWTError:
+        return None
+    if payload.get("type") != "oauth2_consent_session":
+        return None
+
+    user_id = str(payload.get("sub", "")).strip()
+    if not user_id:
+        return None
+    user = await db.get(User, user_id)
+    if user is None:
+        return None
+
+    raw_iat_ms = payload.get("iat_ms")
+    token_iat_ms = (
+        int(raw_iat_ms)
+        if isinstance(raw_iat_ms, (int, float))
+        else int(payload.get("iat", 0)) * 1000
+    )
+    if user.token_valid_after > 0 and token_iat_ms < user.token_valid_after:
+        return None
+
+    raw_scopes = payload.get("scopes")
+    scopes = [str(s) for s in raw_scopes] if isinstance(raw_scopes, list) else list(DEFAULT_SCOPES)
+    raw_class = str(payload.get("token_class", "api_token"))
+    token_class: Literal["interactive", "oauth2_client", "api_token"] = (
+        "interactive"
+        if raw_class == "interactive"
+        else ("oauth2_client" if raw_class == "oauth2_client" else "api_token")
+    )
+    return AuthContext(
+        user_id=user.id,
+        scopes=scopes,
+        auth_method="jwt",
+        token_class=token_class,
+    )
+
+
+def _set_oauth2_session_cookie(
+    response: Response,
+    request: Request,
+    auth: AuthContext,
+) -> None:
+    """Persist a scoped consent-only HttpOnly cookie under /oauth2 for 1-click future approvals."""
+    max_age = 30 * 86400
+    if auth.expires_at is not None:
+        remaining = int((auth.expires_at - now_ms()) / 1000)
+        if remaining <= 0:
+            return
+        max_age = max(60, min(max_age, remaining))
+
+    session_jwt = create_oauth2_consent_session_token(
+        subject=auth.user_id,
+        scopes=auth.scopes,
+        token_class=auth.token_class,
+        expires_delta_seconds=max_age,
+    )
+    response.set_cookie(
+        key=_OAUTH2_SESSION_COOKIE,
+        value=session_jwt,
+        max_age=max_age,
+        httponly=True,
+        secure=_is_secure_request(request),
+        samesite="lax",
+        path="/oauth2",
+    )
+
+
+def _render_sso_links_html() -> str:
+    settings = get_settings()
+    providers: list[str] = []
+    if settings.voidauth_client_id:
+        providers.append("VoidAuth")
+    if settings.discord_client_id:
+        providers.append("Discord")
+    if settings.google_client_id:
+        providers.append("Google")
+    if not providers:
+        return (
+            '<div class="sso-box">Need a token? Create a scoped Personal Access Token in '
+            '<a href="/">Pawsitive Settings &rarr; API Tokens</a>.</div>'
+        )
+    provider_text = ", ".join(providers)
+    return (
+        f'<div class="sso-box">Prefer SSO ({html.escape(provider_text)})? '
+        '<a href="/">Sign in to Pawsitive Web UI</a> first, then refresh this page for '
+        "1-click approval, or paste a Personal Access Token above.</div>"
+    )
+
+
+def _render_auth_fields_html(has_session: bool) -> str:
+    if has_session:
+        return (
+            '<p class="hint">Signed in via active browser session. '
+            "Click below to complete authorization.</p>"
+            "<details>"
+            "<summary>Use a different Personal Access Token</summary>"
+            '<input name="token" type="password" autocomplete="off" '
+            'placeholder="Optional: paw_pat_... or session token" />'
+            '<label class="check-row">'
+            '<input type="checkbox" name="remember_session" value="1" checked />'
+            "<span>Keep me signed in on this browser for future approvals</span>"
+            "</label>"
+            "</details>"
+        )
+    return (
+        '<label for="oauth-token-input">Personal Access Token or Session Token</label>'
+        '<input id="oauth-token-input" name="token" type="password" autocomplete="off" '
+        'placeholder="paw_pat_... token" required />'
+        '<label class="check-row">'
+        '<input type="checkbox" name="remember_session" value="1" checked />'
+        "<span>Keep me signed in on this browser for future approvals</span>"
+        "</label>"
+        f"{_render_sso_links_html()}"
+    )
+
+
+async def _authenticate_oauth_form_caller(
+    request: Request,
+    token: str | None,
+    db: AsyncSession,
+) -> tuple[AuthContext, bool]:
+    """Authenticate an OAuth2 form submission. Returns (AuthContext, used_pasted_token)."""
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        raw_header_token = auth_header.removeprefix("Bearer ").strip()
+        if raw_header_token:
+            return await authenticate_token_string(raw_header_token, db), False
+
+    if token and token.strip():
+        return await authenticate_token_string(token.strip(), db), True
+
+    session_auth = await _resolve_consent_session(request, db)
+    if session_auth is not None:
+        return session_auth, False
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required to approve OAuth2 consent",
+    )
+
+
+def _render_web_page_token_html(
+    *,
+    client_id: str,
+    granted_scopes: list[str],
+    issued_value: str,
+    value_label: str,
+) -> str:
+    safe_client = html.escape(client_id)
+    safe_scopes = ", ".join(html.escape(s) for s in granted_scopes)
+    safe_value = html.escape(issued_value)
+    safe_label = html.escape(value_label)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Authorization Complete — Pawsitive</title>
+  <style>{_OAUTH_PAGE_CSS}</style>
+  <script src="/oauth2/assets/oauth-ui.js" defer></script>
+</head>
+<body>
+  <div class="card">
+    <h1>Authorization Complete</h1>
+    <p>Copy your {safe_label.lower()} below and paste it into your desktop application.</p>
+    <div class="meta">
+      <div><strong>Client ID:</strong> {safe_client}</div>
+      <div><strong>Granted Scopes:</strong> {safe_scopes}</div>
+    </div>
+    <label for="issued-token">{safe_label}</label>
+    <input id="issued-token" class="token-box" type="text" readonly value="{safe_value}" />
+    <button type="button" data-copy-target="issued-token">Copy {safe_label}</button>
+    <div id="copy-status" class="copy-status" aria-live="polite"></div>
+    <div class="sso-box">
+      You can close this tab after pasting the token, or
+      <a href="/ui/integrations">open Integration Status</a>.
+    </div>
+  </div>
+</body>
+</html>"""
+
+
 def _parse_oauth_scopes(raw_scope: str) -> list[str]:
     parts = [p.strip() for p in raw_scope.replace(",", " ").split() if p.strip()]
     valid = [p for p in parts if p in VALID_API_SCOPES]
@@ -927,10 +1430,11 @@ def _parse_oauth_scopes(raw_scope: str) -> list[str]:
     return valid
 
 
-async def _issue_oauth2_authorization_redirect(
+async def _issue_oauth2_authorization_response(
     *,
     auth: AuthContext,
     response_type: str,
+    response_mode: str,
     client_id: str,
     redirect_uri: str,
     requested_scopes: list[str],
@@ -938,7 +1442,7 @@ async def _issue_oauth2_authorization_redirect(
     code_challenge: str | None,
     code_challenge_method: str | None,
     db: AsyncSession,
-) -> RedirectResponse:
+) -> Response:
     granted_scopes = [s for s in requested_scopes if auth.has_scope(s) and s != "*"]
     if not granted_scopes:
         raise HTTPException(
@@ -947,16 +1451,28 @@ async def _issue_oauth2_authorization_redirect(
         )
 
     if response_type == "token":
-        raw_pat = await AuthService.issue_oauth2_implicit_token(
+        raw_pat, ttl_seconds = await AuthService.issue_oauth2_implicit_token(
             db=db,
             user_id=auth.user_id,
             client_id=client_id,
             granted_scopes=granted_scopes,
         )
+        if response_mode == "web_page":
+            return HTMLResponse(
+                content=_render_web_page_token_html(
+                    client_id=client_id,
+                    granted_scopes=granted_scopes,
+                    issued_value=raw_pat,
+                    value_label="Access Token",
+                ),
+                status_code=status.HTTP_200_OK,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
         fragment_params: dict[str, str] = {
             "access_token": raw_pat,
             "token_type": "bearer",
-            "expires_in": "3600",
+            "expires_in": str(ttl_seconds),
+            "scope": ",".join(granted_scopes),
         }
         if state:
             fragment_params["state"] = state
@@ -975,6 +1491,17 @@ async def _issue_oauth2_authorization_redirect(
         code_challenge=code_challenge,
         code_challenge_method=code_challenge_method,
     )
+    if response_mode == "web_page":
+        return HTMLResponse(
+            content=_render_web_page_token_html(
+                client_id=client_id,
+                granted_scopes=granted_scopes,
+                issued_value=encoded_code,
+                value_label="Authorization Code",
+            ),
+            status_code=status.HTTP_200_OK,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
     query_params: dict[str, str] = {"code": encoded_code}
     if state:
         query_params["state"] = state
@@ -1016,10 +1543,30 @@ def _verify_pkce_verifier(
     return False
 
 
+def _normalize_response_mode(response_mode: str) -> str:
+    cleaned = response_mode.strip().lower() or "fragment"
+    if cleaned not in ("fragment", "web_page", "query"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported response_mode. Expected 'fragment', 'query', or 'web_page'.",
+        )
+    return cleaned
+
+
+async def oauth2_ui_script_endpoint() -> Response:
+    """Serve CSP-compliant external JS helper for OAuth2 consent and device pages."""
+    return Response(
+        content=_OAUTH_UI_SCRIPT,
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @router.get("/oauth2/authorize", response_model=None)
 async def oauth2_authorize_endpoint(
     request: Request,
     response_type: str = Query(default="token"),
+    response_mode: str = Query(default="fragment"),
     client_id: str = Query(default="telemetry-client"),
     redirect_uri: str = Query(default="http://localhost:7385/"),
     scope: str = Query(default="data:heart_rate:read data:statistics:read"),
@@ -1028,26 +1575,34 @@ async def oauth2_authorize_endpoint(
     code_challenge_method: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """OAuth2 authorization endpoint supporting token and code grants with POST+CSRF consent."""
+    """OAuth2 authorization endpoint supporting token, code, and web_page with POST+CSRF consent."""
     if response_type not in ("token", "code"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unsupported response_type. Expected 'token' or 'code'.",
         )
 
-    AuthService.validate_redirect_uri(redirect_uri)
+    normalized_mode = _normalize_response_mode(response_mode)
+    if normalized_mode != "web_page":
+        AuthService.validate_redirect_uri(redirect_uri)
+    elif len(redirect_uri) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in redirect_uri):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid redirect_uri parameter",
+        )
     pkce_challenge, pkce_method = _validate_pkce_params(code_challenge, code_challenge_method)
     requested_scopes = _parse_oauth_scopes(scope)
 
-    # Programmatic API callers supplying explicit Authorization: Bearer header redirect immediately
+    # Programmatic API callers supplying explicit Authorization: Bearer header resolve immediately
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.startswith("Bearer "):
         raw_token = auth_header.removeprefix("Bearer ").strip()
         if raw_token:
             auth = await authenticate_token_string(raw_token, db)
-            return await _issue_oauth2_authorization_redirect(
+            return await _issue_oauth2_authorization_response(
                 auth=auth,
                 response_type=response_type,
+                response_mode=normalized_mode,
                 client_id=client_id,
                 redirect_uri=redirect_uri,
                 requested_scopes=requested_scopes,
@@ -1065,96 +1620,34 @@ async def oauth2_authorize_endpoint(
         redirect_uri=redirect_uri,
         scope=scope,
         response_type=response_type,
+        response_mode=normalized_mode,
     )
-    has_session_cookie = bool(request.cookies.get(ACCESS_COOKIE_NAME))
+    has_session = (await _resolve_consent_session(request, db)) is not None
 
     safe_client = html.escape(client_id)
-    safe_redirect = html.escape(redirect_uri)
+    safe_redirect = html.escape(redirect_uri or "(in-browser copy page)")
+    safe_redirect_raw = html.escape(redirect_uri)
     safe_scopes = ", ".join(html.escape(s) for s in requested_scopes)
     safe_response_type = html.escape(response_type)
+    safe_response_mode = html.escape(normalized_mode)
     safe_scope_raw = html.escape(scope)
     safe_state = html.escape(state)
     safe_csrf = html.escape(csrf_token)
     safe_pkce_c = html.escape(pkce_challenge or "")
     safe_pkce_m = html.escape(pkce_method or "")
-    token_input_hint = (
-        '<p class="hint">Signed in via active browser session. Click Authorize to approve.</p>'
-        if has_session_cookie
-        else '<input name="token" type="password" autocomplete="off" '
-        'placeholder="Session Token or paw_pat_... token" required />'
+    delivery_line = (
+        "<div><strong>Delivery:</strong> Display copyable token in browser</div>"
+        if normalized_mode == "web_page"
+        else f"<div><strong>Redirect URI:</strong> {safe_redirect}</div>"
     )
+    auth_fields_html = _render_auth_fields_html(has_session)
     consent_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Authorize Application — Pawsitive</title>
-  <style>
-    :root {{
-      color-scheme: dark light;
-      --bg: #0f1419;
-      --card: #182026;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --primary: #58a6ff;
-      --border: #30363d;
-    }}
-    body {{
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: var(--bg);
-      color: var(--text);
-      font-family: system-ui, -apple-system, sans-serif;
-      padding: 16px;
-    }}
-    .card {{
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      max-width: 440px;
-      width: 100%;
-      padding: 28px;
-      box-sizing: border-box;
-      box-shadow: 0 12px 32px rgba(0,0,0,0.35);
-    }}
-    h1 {{ margin: 0 0 8px; font-size: 20px; }}
-    p {{ margin: 0 0 16px; color: var(--muted); font-size: 14px; line-height: 1.5; }}
-    .hint {{ color: #7ee787; font-size: 13px; }}
-    .meta {{
-      background: rgba(255,255,255,0.04);
-      border-radius: 12px;
-      padding: 12px 14px;
-      margin-bottom: 18px;
-      font-size: 13px;
-    }}
-    .meta div {{ margin-bottom: 6px; word-break: break-all; }}
-    .meta div:last-child {{ margin-bottom: 0; }}
-    input {{
-      width: 100%;
-      box-sizing: border-box;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      margin-bottom: 14px;
-      font-size: 14px;
-    }}
-    button {{
-      width: 100%;
-      padding: 12px;
-      border: none;
-      border-radius: 999px;
-      background: var(--primary);
-      color: #051626;
-      font-weight: 700;
-      font-size: 14px;
-      cursor: pointer;
-    }}
-  </style>
+  <style>{_OAUTH_PAGE_CSS}</style>
 </head>
 <body>
   <div class="card">
@@ -1162,30 +1655,25 @@ async def oauth2_authorize_endpoint(
     <p>An external integration is requesting access to your live biometric stream.</p>
     <div class="meta">
       <div><strong>Client ID:</strong> {safe_client}</div>
-      <div><strong>Redirect URI:</strong> {safe_redirect}</div>
+      {delivery_line}
       <div><strong>Scopes:</strong> {safe_scopes}</div>
     </div>
     <form method="post" action="/oauth2/authorize">
       <input type="hidden" name="csrf_token" value="{safe_csrf}" />
       <input type="hidden" name="response_type" value="{safe_response_type}" />
+      <input type="hidden" name="response_mode" value="{safe_response_mode}" />
       <input type="hidden" name="client_id" value="{safe_client}" />
-      <input type="hidden" name="redirect_uri" value="{safe_redirect}" />
+      <input type="hidden" name="redirect_uri" value="{safe_redirect_raw}" />
       <input type="hidden" name="scope" value="{safe_scope_raw}" />
       <input type="hidden" name="state" value="{safe_state}" />
       <input type="hidden" name="code_challenge" value="{safe_pkce_c}" />
       <input type="hidden" name="code_challenge_method" value="{safe_pkce_m}" />
-      {token_input_hint}
+      {auth_fields_html}
       <button type="submit">Authorize Integration</button>
     </form>
   </div>
 </body>
 </html>"""
-    settings = get_settings()
-    secure = (
-        settings.environment == "production"
-        or request.url.scheme == "https"
-        or request.headers.get("x-forwarded-proto", "").lower() == "https"
-    )
     html_res = HTMLResponse(
         content=consent_html,
         status_code=status.HTTP_200_OK,
@@ -1196,11 +1684,30 @@ async def oauth2_authorize_endpoint(
         value=csrf_nonce,
         max_age=600,
         httponly=True,
-        secure=secure,
+        secure=_is_secure_request(request),
         samesite="lax",
         path="/oauth2/authorize",
     )
     return html_res
+
+
+async def _read_form_or_json_body(request: Request) -> dict[str, Any]:
+    """Parse either application/json or form-encoded request bodies cleanly."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            raw_json = await request.json()
+            return raw_json if isinstance(raw_json, dict) else {}
+        except ValueError:
+            return {}
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form_data = await request.form()
+        return {k: str(v) for k, v in form_data.items()}
+    try:
+        raw_json = await request.json()
+        return raw_json if isinstance(raw_json, dict) else {}
+    except ValueError:
+        return {}
 
 
 @router.post("/oauth2/authorize", response_model=None)
@@ -1208,13 +1715,15 @@ async def oauth2_authorize_post_endpoint(
     request: Request,
     csrf_token: str = Form(...),
     response_type: str = Form(default="token"),
+    response_mode: str = Form(default="fragment"),
     client_id: str = Form(default="telemetry-client"),
-    redirect_uri: str = Form(default="http://localhost:7385/"),
+    redirect_uri: str = Form(default=""),
     scope: str = Form(default="data:heart_rate:read data:statistics:read"),
     state: str = Form(default=""),
     code_challenge: str | None = Form(default=None),
     code_challenge_method: str | None = Form(default=None),
     token: str | None = Form(default=None),
+    remember_session: str | None = Form(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Process POST OAuth2 consent form with CSRF token + double-submit cookie verification."""
@@ -1224,7 +1733,14 @@ async def oauth2_authorize_post_endpoint(
             detail="Unsupported response_type. Expected 'token' or 'code'.",
         )
 
-    AuthService.validate_redirect_uri(redirect_uri)
+    normalized_mode = _normalize_response_mode(response_mode)
+    if normalized_mode != "web_page":
+        AuthService.validate_redirect_uri(redirect_uri)
+    elif len(redirect_uri) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in redirect_uri):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid redirect_uri parameter",
+        )
     pkce_challenge, pkce_method = _validate_pkce_params(
         code_challenge or None, code_challenge_method or None
     )
@@ -1250,32 +1766,19 @@ async def oauth2_authorize_post_endpoint(
         or csrf_payload.get("redirect_uri") != redirect_uri
         or csrf_payload.get("scope") != scope
         or csrf_payload.get("response_type") != response_type
+        or csrf_payload.get("response_mode", "fragment") != normalized_mode
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="OAuth2 consent CSRF verification failed",
         )
 
-    raw_token: str | None = None
-    auth_header = request.headers.get("authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        raw_token = auth_header.removeprefix("Bearer ").strip()
-    elif request.cookies.get(ACCESS_COOKIE_NAME):
-        raw_token = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
-    elif token and token.strip():
-        raw_token = token.strip()
-
-    if not raw_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required to approve OAuth2 consent",
-        )
-
-    auth = await authenticate_token_string(raw_token, db)
+    auth, used_pasted_token = await _authenticate_oauth_form_caller(request, token, db)
     requested_scopes = _parse_oauth_scopes(scope)
-    redirect_res = await _issue_oauth2_authorization_redirect(
+    auth_res = await _issue_oauth2_authorization_response(
         auth=auth,
         response_type=response_type,
+        response_mode=normalized_mode,
         client_id=client_id,
         redirect_uri=redirect_uri,
         requested_scopes=requested_scopes,
@@ -1284,36 +1787,318 @@ async def oauth2_authorize_post_endpoint(
         code_challenge_method=pkce_method,
         db=db,
     )
-    redirect_res.delete_cookie(key=_CONSENT_CSRF_COOKIE, path="/oauth2/authorize")
-    return redirect_res
+    if used_pasted_token and _is_truthy_form_flag(remember_session):
+        _set_oauth2_session_cookie(auth_res, request, auth)
+    auth_res.delete_cookie(key=_CONSENT_CSRF_COOKIE, path="/oauth2/authorize")
+    return auth_res
+
+
+@router.post(
+    "/oauth2/device_authorization",
+    dependencies=[Depends(rate_limit_ip("oauth2_device_auth", limit=30, window_seconds=60))],
+)
+async def oauth2_device_authorization_endpoint(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """RFC 8628 Device Authorization Endpoint (accepts Form or JSON)."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+    body_dict = await _read_form_or_json_body(request)
+    resolved_client = str(body_dict.get("client_id") or "telemetry-device").strip()
+    if not resolved_client:
+        resolved_client = "telemetry-device"
+    resolved_scope_raw = str(body_dict.get("scope") or "")
+    parsed_scopes = _parse_oauth_scopes(resolved_scope_raw)
+    origin = _get_public_origin(request)
+    return await AuthService.create_device_authorization(
+        db=db,
+        client_id=resolved_client,
+        scopes=parsed_scopes,
+        base_origin=origin,
+    )
+
+
+async def oauth2_device_verify_get_endpoint(
+    request: Request,
+    user_code: str = Query(default=""),
+    db: AsyncSession = Depends(get_db),
+) -> HTMLResponse:
+    """RFC 8628 Device Verification UI (GET /oauth2/device)."""
+    csrf_nonce = secrets.token_urlsafe(24)
+    csrf_token = create_device_csrf_token(csrf_nonce)
+    has_session = (await _resolve_consent_session(request, db)) is not None
+
+    normalized_code = AuthService.normalize_device_user_code(user_code) if user_code.strip() else ""
+    preview_html = ""
+    if normalized_code:
+        found = await AuthService.get_device_code_by_user_code(db, normalized_code)
+        if found is None:
+            preview_html = (
+                '<p class="warn">Code not found. Double-check the code shown on your device.</p>'
+            )
+        elif found.expires_at < now_ms():
+            preview_html = (
+                '<p class="warn">This device code has expired. Request a new code on your app.</p>'
+            )
+        elif found.status != "pending":
+            preview_html = (
+                f'<p class="warn">This device code has already been '
+                f"{html.escape(found.status)}.</p>"
+            )
+        else:
+            safe_client = html.escape(found.client_id)
+            safe_scopes = ", ".join(html.escape(s) for s in found.scopes)
+            preview_html = (
+                '<div class="meta">'
+                f"<div><strong>Client ID:</strong> {safe_client}</div>"
+                f"<div><strong>Requested Scopes:</strong> {safe_scopes}</div>"
+                "</div>"
+            )
+
+    safe_user_code = html.escape(normalized_code)
+    safe_csrf = html.escape(csrf_token)
+    auth_fields_html = _render_auth_fields_html(has_session)
+    device_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Verify Device — Pawsitive</title>
+  <style>{_OAUTH_PAGE_CSS}</style>
+  <script src="/oauth2/assets/oauth-ui.js" defer></script>
+</head>
+<body>
+  <div class="card">
+    <h1>Authorize Device</h1>
+    <p>Enter the verification code shown in your external application to grant telemetry access.</p>
+    {preview_html}
+    <form method="post" action="/oauth2/device">
+      <input type="hidden" name="csrf_token" value="{safe_csrf}" />
+      <label for="device-user-code">Device Code</label>
+      <input
+        id="device-user-code"
+        class="code-input"
+        name="user_code"
+        type="text"
+        value="{safe_user_code}"
+        placeholder="XXXX-XXXX"
+        autocomplete="off"
+        data-user-code-input="1"
+        required
+      />
+      {auth_fields_html}
+      <div class="btn-row">
+        <button type="submit" name="action" value="approve">Approve Device</button>
+        <button type="submit" name="action" value="deny" class="btn-danger">Deny</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>"""
+    html_res = HTMLResponse(
+        content=device_html,
+        status_code=status.HTTP_200_OK,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    html_res.set_cookie(
+        key=_DEVICE_CSRF_COOKIE,
+        value=csrf_nonce,
+        max_age=600,
+        httponly=True,
+        secure=_is_secure_request(request),
+        samesite="lax",
+        path="/oauth2/device",
+    )
+    return html_res
+
+
+async def oauth2_device_verify_post_endpoint(
+    request: Request,
+    csrf_token: str = Form(...),
+    user_code: str = Form(...),
+    action: str = Form(default="approve"),
+    token: str | None = Form(default=None),
+    remember_session: str | None = Form(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> HTMLResponse:
+    """Process POST /oauth2/device Approve/Deny action with double-submit CSRF verification."""
+    cookie_nonce = request.cookies.get(_DEVICE_CSRF_COOKIE)
+    if not cookie_nonce:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing OAuth2 device CSRF cookie",
+        )
+    try:
+        csrf_payload = decode_jwt_token(csrf_token)
+    except jwt.PyJWTError as err:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired OAuth2 device CSRF token",
+        ) from err
+
+    if csrf_payload.get("type") != "oauth2_device_csrf" or not hmac.compare_digest(
+        str(csrf_payload.get("nonce", "")), cookie_nonce
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="OAuth2 device CSRF verification failed",
+        )
+
+    cleaned_action = action.strip().lower()
+    if cleaned_action not in ("approve", "deny"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid action. Expected 'approve' or 'deny'.",
+        )
+    typed_action: Literal["approve", "deny"] = "approve" if cleaned_action == "approve" else "deny"
+
+    auth, used_pasted_token = await _authenticate_oauth_form_caller(request, token, db)
+    row = await AuthService.decide_device_authorization(
+        db=db,
+        user_code=user_code,
+        user_id=auth.user_id,
+        caller_has_scope=auth.has_scope,
+        action=typed_action,
+    )
+
+    safe_client = html.escape(row.client_id)
+    if typed_action == "approve":
+        title = "Device Approved — Pawsitive"
+        heading = "Device Approved"
+        message = (
+            f"Access has been granted to <strong>{safe_client}</strong>. "
+            "You can return to your application now."
+        )
+    else:
+        title = "Authorization Denied — Pawsitive"
+        heading = "Authorization Denied"
+        message = f"Access request from <strong>{safe_client}</strong> was denied."
+
+    done_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title}</title>
+  <style>{_OAUTH_PAGE_CSS}</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{heading}</h1>
+    <p>{message}</p>
+    <div class="btn-row">
+      <a class="btn-link" href="/ui/integrations">View Integration Status</a>
+      <a class="btn-link btn-secondary" href="/">Open Pawsitive</a>
+    </div>
+  </div>
+</body>
+</html>"""
+    html_res = HTMLResponse(
+        content=done_html,
+        status_code=status.HTTP_200_OK,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    if used_pasted_token and _is_truthy_form_flag(remember_session):
+        _set_oauth2_session_cookie(html_res, request, auth)
+    html_res.delete_cookie(key=_DEVICE_CSRF_COOKIE, path="/oauth2/device")
+    return html_res
+
+
+async def ui_integrations_page() -> HTMLResponse:
+    """Branded confirmation page for authorized external telemetry integrations."""
+    page_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Integration Connected — Pawsitive</title>
+  <style>{_OAUTH_PAGE_CSS}</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Integration Connected</h1>
+    <p>
+      Your external telemetry integration is authorized with Pawsitive. You can monitor live
+      biometrics or manage and revoke API tokens anytime from the dashboard.
+    </p>
+    <div class="btn-row">
+      <a class="btn-link" href="/?tab=heart_rate&amp;hrTab=integrations">
+        Manage Tokens &amp; Integrations
+      </a>
+      <a class="btn-link btn-secondary" href="/?tab=heart_rate">Open Live Heart Rate</a>
+    </div>
+  </div>
+</body>
+</html>"""
+    return HTMLResponse(
+        content=page_html,
+        status_code=status.HTTP_200_OK,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def ui_fallback_redirect(rest: str) -> RedirectResponse:
+    """Redirect legacy /ui/* browser paths cleanly to the Pawsitive Web UI."""
+    _ = rest
+    return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+
+
+async def widget_short_redirect(widget_id: str, request: Request) -> RedirectResponse:
+    """Redirect /widget/{widget_id} to Pawsitive's native OBS overlay /widget/view/{widget_id}."""
+    if widget_id == "view":
+        return RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+    target = f"/widget/view/{widget_id}"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+    return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
 
 
 @router.post(
     "/oauth2/token",
+    response_model=None,
     dependencies=[Depends(rate_limit_ip("oauth2_token", limit=60, window_seconds=60))],
 )
 async def oauth2_token_endpoint(
+    request: Request,
     response: Response,
-    grant_type: str | None = Form(default=None),
-    code: str | None = Form(default=None),
-    refresh_token: str | None = Form(default=None),
-    client_id: str | None = Form(default=None),
-    redirect_uri: str | None = Form(default=None),
-    code_verifier: str | None = Form(default=None),
-    payload: dict[str, Any] | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """OAuth2 Token Exchange Endpoint supporting authorization_code (with PKCE) & refresh_token."""
+) -> Response | dict[str, Any]:
+    """OAuth2 Token Endpoint supporting authorization_code (PKCE), device_code, & refresh_token."""
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
 
-    body_dict = payload if isinstance(payload, dict) else {}
-    resolved_grant = grant_type or body_dict.get("grant_type") or ""
-    resolved_code = code or body_dict.get("code")
-    resolved_refresh = refresh_token or body_dict.get("refresh_token")
-    resolved_client = client_id or body_dict.get("client_id")
-    resolved_redirect = redirect_uri or body_dict.get("redirect_uri")
-    resolved_verifier = code_verifier or body_dict.get("code_verifier")
+    body_dict = await _read_form_or_json_body(request)
+    resolved_grant = str(body_dict.get("grant_type") or "")
+    resolved_code = body_dict.get("code")
+    resolved_device_code = body_dict.get("device_code")
+    resolved_refresh = body_dict.get("refresh_token")
+    resolved_client = body_dict.get("client_id")
+    resolved_redirect = body_dict.get("redirect_uri")
+    resolved_verifier = body_dict.get("code_verifier")
+
+    if resolved_grant == _DEVICE_CODE_GRANT_TYPE:
+        if not resolved_device_code:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": "invalid_request",
+                    "error_description": "missing device_code",
+                },
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+        status_code, body = await AuthService.poll_device_token(
+            db=db,
+            device_code=str(resolved_device_code),
+            client_id=str(resolved_client) if resolved_client else None,
+        )
+        return JSONResponse(
+            status_code=status_code,
+            content=body,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
     if resolved_grant == "authorization_code":
         if not resolved_code:

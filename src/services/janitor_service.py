@@ -15,7 +15,7 @@ from src.models.taxonomy import (
     CustomTagModel,
     ReminderModel,
 )
-from src.models.user import RefreshToken
+from src.models.user import OAuthDeviceCode, RefreshToken
 from src.services.storage_service import get_storage_backend
 
 logger = logging.getLogger("pawsitive.janitor")
@@ -41,6 +41,10 @@ class JanitorService:
         rt_res = await db.execute(delete(RefreshToken).where(RefreshToken.expires_at < rt_cutoff))
         pair_res = await db.execute(
             delete(WatchPairCodeModel).where(WatchPairCodeModel.expires_at < now)
+        )
+        device_cutoff = now - _RATE_LIMIT_RETENTION_MS
+        device_res = await db.execute(
+            delete(OAuthDeviceCode).where(OAuthDeviceCode.expires_at < device_cutoff)
         )
         pause_res = await db.execute(
             delete(IngestionPauseModel).where(IngestionPauseModel.ends_at_ms < now)
@@ -96,6 +100,7 @@ class JanitorService:
         summary = {
             "refresh_tokens": int(getattr(rt_res, "rowcount", 0) or 0),
             "pair_codes": int(getattr(pair_res, "rowcount", 0) or 0),
+            "device_codes": int(getattr(device_res, "rowcount", 0) or 0),
             "pauses": int(getattr(pause_res, "rowcount", 0) or 0),
             "rate_limits": int(getattr(rl_res, "rowcount", 0) or 0),
             "tombstones": tombstones_deleted,

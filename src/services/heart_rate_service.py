@@ -703,9 +703,13 @@ class HeartRateService:
     ) -> HeartRateStatisticsResponse:
         range_hours = {"24h": 24, "7d": 24 * 7, "30d": 24 * 30}.get(time_range)
         if range_hours is None:
-            raise HTTPException(
+            from src.api.deps import TelemetryHTTPException
+
+            raise TelemetryHTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="no_supported_time_range_24h_7d_30d",
+                error_code="7015",
+                error_message="no_supported_time_range_24h_7d_30d",
             )
 
         cutoff_ms = now_ms() - (range_hours * 3600 * 1000)

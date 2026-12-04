@@ -21,6 +21,22 @@ ACCESS_COOKIE_NAME = "pawsitive_access_token"
 REFRESH_COOKIE_NAME = "pawsitive_refresh_token"
 
 
+class TelemetryHTTPException(HTTPException):
+    """HTTPException carrying standard error_code and error_message fields alongside detail."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        detail: str,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.error_code = error_code
+        self.error_message = error_message
+
+
 @dataclass
 class AuthContext:
     user_id: str
@@ -253,9 +269,11 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
         if cached is not None and (now - cached.cached_at_ms) < _PAT_CACHE_TTL_MS:
             if cached.expires_at is not None and cached.expires_at < now:
                 _PAT_CACHE.pop(token_hash, None)
-                raise HTTPException(
+                raise TelemetryHTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="API token has expired",
+                    error_code="7006",
+                    error_message="token_expired",
                 )
             return AuthContext(
                 user_id=cached.user_id,
@@ -270,15 +288,19 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
         token_row = (await db.execute(stmt)).scalar_one_or_none()
         if token_row is None or token_row.is_revoked:
             _PAT_CACHE.pop(token_hash, None)
-            raise HTTPException(
+            raise TelemetryHTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked API token",
+                error_code="7005",
+                error_message="token_not_found",
             )
         if token_row.expires_at is not None and token_row.expires_at < now:
             _PAT_CACHE.pop(token_hash, None)
-            raise HTTPException(
+            raise TelemetryHTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="API token has expired",
+                error_code="7006",
+                error_message="token_expired",
             )
         # Throttle last_used_at DB writes to at most once per minute (avoids 1 Hz writes)
         effective_last_used = token_row.last_used_at
@@ -309,30 +331,45 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
     # 2. Signed JWT Access Token
     try:
         payload = decode_jwt_token(raw_token)
+    except jwt.ExpiredSignatureError as err:
+        raise TelemetryHTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="JWT token has expired",
+            error_code="7006",
+            error_message="token_expired",
+        ) from err
     except jwt.PyJWTError as err:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired JWT token",
+            error_code="7005",
+            error_message="token_not_found",
         ) from err
 
     if payload.get("type") != "access":
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is not an access token",
+            error_code="7005",
+            error_message="token_not_found",
         )
 
     user_id = str(payload.get("sub", "")).strip()
     if not user_id:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Malformed token subject",
+            error_code="7005",
+            error_message="token_not_found",
         )
 
     user = await db.get(User, user_id)
     if user is None:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account not found",
+            error_code="7005",
+            error_message="token_not_found",
         )
 
     raw_iat_ms = payload.get("iat_ms")
@@ -343,9 +380,11 @@ async def authenticate_token_string(raw_token: str, db: AsyncSession) -> AuthCon
         token_iat_ms = int(raw_iat) * 1000 if isinstance(raw_iat, (int, float)) else 0
 
     if user.token_valid_after > 0 and token_iat_ms < user.token_valid_after:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session token has been invalidated",
+            error_code="7005",
+            error_message="token_not_found",
         )
 
     raw_token_class = payload.get("token_class", "interactive")
@@ -401,9 +440,11 @@ async def get_telemetry_auth_context(
         raw_token = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
 
     if not raw_token:
-        raise HTTPException(
+        raise TelemetryHTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid Bearer token or access_token parameter",
+            error_code="7009",
+            error_message="missing_authorization_header",
         )
 
     return await authenticate_token_string(raw_token, db)
@@ -442,9 +483,11 @@ def require_telemetry_scope(
         auth: AuthContext = Depends(get_telemetry_auth_context),
     ) -> AuthContext:
         if not auth.has_scope(required_scope):
-            raise HTTPException(
+            raise TelemetryHTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Missing required token scope: '{required_scope}'",
+                error_code="7011",
+                error_message="error_invalid_scope",
             )
         return auth
 
