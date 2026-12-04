@@ -152,5 +152,6 @@ Before submitting or reporting any changes in `Backend/`, the AI Agent MUST run 
 2. [ ] `uv run ruff check src tests` passes cleanly.
 3. [ ] `uv run ty check src tests` reports zero type errors.
 4. [ ] `uv run vulture src tests` finds zero dead code items.
-5. [ ] `uv run pytest -v` runs all 20 tests cleanly.
-6. [ ] No debug flags, test tokens, mock code bypasses, or hardcoded secrets exist.
+5. [ ] `uv run pytest -v` runs all 60 tests cleanly (including `tests/test_telemetry_dropin.py` for OAuth2 Implicit/Device Flow, WebSocket pre-accept HTTP `401`/`400` denials, and redirect URI hardening).
+6. [ ] No debug flags, test tokens, mock code bypasses, hardcoded secrets, personal domains/IPs, or proprietary third-party brand names exist.
+7. [ ] OAuth2 consent session cookie (`pawsitive_oauth2_session`, `type="oauth2_consent_session"`) remains strictly isolated to `/oauth2/*` and rejected by diary/admin APIs (zero privilege escalation), and WebSocket denials always return true pre-accept HTTP `401`/`400` via `send_denial_response` (never `403`).

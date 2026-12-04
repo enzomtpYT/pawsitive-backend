@@ -108,6 +108,11 @@ graph TD
   - `diary:sync`: Full two-way sync for entries, photos, taxonomy, settings, and E2EE key slots (Mobile and companion apps).
   - `backup:export`: Export complete encrypted account backup archives (Automated NAS/cron scripts).
   - `*`: Full administrative account access (including creating/revoking tokens).
+- **OAuth2 Telemetry Authorization Server**:
+  - Implicit Grant (`GET/POST /oauth2/authorize`, default 1-year TTL via `OAUTH2_IMPLICIT_TOKEN_TTL_SECONDS`, `scope` echoed in redirect fragment, `response_mode=web_page` manual token copy view with CSP-strict `/oauth2/assets/oauth-ui.js`).
+  - Authorization Code Grant with PKCE (`S256`/`plain`) and refresh token rotation (`POST /oauth2/token`).
+  - RFC 8628 Device Authorization Flow (`POST /oauth2/device_authorization`, `GET/POST /oauth2/device`, `grant_type=urn:ietf:params:oauth:grant-type:device_code`).
+  - Pre-accept HTTP `401`/`400` WebSocket handshake denials (`7005`/`7006`/`6003`/`6009`) and `POST /oauth2/revoke`.
 - **Backwards Compatibility**: Transparent `SCOPE_ALIASES` mapping ensures legacy granular tokens (`sync:read`, `sync:write`, `heart_rate:read`, `heart_rate:write`, `backup:all`, etc.) continue functioning without modification.
 
 ---
@@ -116,7 +121,7 @@ graph TD
 
 ```
 Backend/
-├── alembic/                         # Versioned SQLAlchemy/Alembic migrations (001..008)
+├── alembic/                         # Versioned SQLAlchemy/Alembic migrations (001..009)
 ├── src/
 │   ├── api/                         # HTTP controllers & dependency injection
 │   │   ├── deps.py                  # AuthContext, Bearer, HttpOnly Cookie & Scoped Token guards
