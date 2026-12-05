@@ -295,7 +295,7 @@ def test_oauth2_consent_session_cookie_and_no_privilege_escalation(
         },
     )
     assert page2.status_code == 200
-    assert "Signed in via active browser session" in page2.text
+    assert "Signed in to Pawsitive as <strong>@" in page2.text
     csrf2 = _extract_csrf_token(page2.text)
 
     post2 = client.post(
@@ -585,7 +585,7 @@ def test_oauth2_device_flow_full_lifecycle(
         json={"client_id": "unwanted-app", "scope": "data:heart_rate:read"},
     ).json()
     deny_page = client.get(f"/oauth2/device?user_code={deny_init['user_code']}")
-    assert "Signed in via active browser session" in deny_page.text
+    assert "Signed in to Pawsitive as <strong>@" in deny_page.text
     csrf_deny = _extract_csrf_token(deny_page.text)
     deny_post = client.post(
         "/oauth2/device",

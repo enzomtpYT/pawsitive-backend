@@ -1298,7 +1298,16 @@ def _set_oauth2_session_cookie(
     )
 
 
-def _render_sso_links_html() -> str:
+def _build_pawsitive_signin_url(request: Request) -> str:
+    """Build a relative Pawsitive sign-in URL that returns to this exact /oauth2/* page."""
+    path = request.url.path or "/oauth2/authorize"
+    if not path.startswith("/oauth2/"):
+        path = "/oauth2/authorize"
+    rel_target = f"{path}?{request.url.query}" if request.url.query else path
+    return f"/?{urlencode({'next': rel_target})}"
+
+
+def _render_sso_provider_note() -> str:
     settings = get_settings()
     providers: list[str] = []
     if settings.voidauth_client_id:
@@ -1308,42 +1317,47 @@ def _render_sso_links_html() -> str:
     if settings.google_client_id:
         providers.append("Google")
     if not providers:
-        return (
-            '<div class="sso-box">Need a token? Create a scoped Personal Access Token in '
-            '<a href="/">Pawsitive Settings &rarr; API Tokens</a>.</div>'
-        )
-    provider_text = ", ".join(providers)
+        return "Sign in to your Pawsitive account, and you will be returned here automatically."
+    provider_text = " / ".join(providers)
     return (
-        f'<div class="sso-box">Prefer SSO ({html.escape(provider_text)})? '
-        '<a href="/">Sign in to Pawsitive Web UI</a> first, then refresh this page for '
-        "1-click approval, or paste a Personal Access Token above.</div>"
+        f"Sign in to your Pawsitive account ({html.escape(provider_text)}), "
+        "and you will be returned here automatically to approve access."
     )
 
 
-def _render_auth_fields_html(has_session: bool) -> str:
-    if has_session:
-        return (
-            '<p class="hint">Signed in via active browser session. '
-            "Click below to complete authorization.</p>"
-            "<details>"
-            "<summary>Use a different Personal Access Token</summary>"
-            '<input name="token" type="password" autocomplete="off" '
-            'placeholder="Optional: paw_pat_... or session token" />'
-            '<label class="check-row">'
-            '<input type="checkbox" name="remember_session" value="1" checked />'
-            "<span>Keep me signed in on this browser for future approvals</span>"
-            "</label>"
-            "</details>"
-        )
+async def _resolve_session_username(auth: AuthContext | None, db: AsyncSession) -> str | None:
+    if auth is None:
+        return None
+    user = await db.get(User, auth.user_id)
+    if user and user.username:
+        return user.username
+    return "pawsitive-user"
+
+
+def _render_signed_in_auth_html(username: str) -> str:
+    safe_user = html.escape(username)
     return (
-        '<label for="oauth-token-input">Personal Access Token or Session Token</label>'
-        '<input id="oauth-token-input" name="token" type="password" autocomplete="off" '
-        'placeholder="paw_pat_... token" required />'
+        f'<p class="hint">Signed in to Pawsitive as <strong>@{safe_user}</strong>. '
+        "Click below to complete authorization.</p>"
+        "<details>"
+        "<summary>Use a different Personal Access Token</summary>"
+        '<input name="token" type="password" autocomplete="off" '
+        'placeholder="Optional: paw_pat_... or session token" />'
         '<label class="check-row">'
         '<input type="checkbox" name="remember_session" value="1" checked />'
         "<span>Keep me signed in on this browser for future approvals</span>"
         "</label>"
-        f"{_render_sso_links_html()}"
+        "</details>"
+    )
+
+
+def _render_signed_out_prompt_html(signin_url: str) -> str:
+    safe_signin = html.escape(signin_url)
+    return (
+        f"<p>{_render_sso_provider_note()}</p>"
+        '<div class="btn-row" style="margin-bottom: 14px;">'
+        f'<a class="btn-link" href="{safe_signin}">Sign in with Pawsitive</a>'
+        "</div>"
     )
 
 
@@ -1622,7 +1636,8 @@ async def oauth2_authorize_endpoint(
         response_type=response_type,
         response_mode=normalized_mode,
     )
-    has_session = (await _resolve_consent_session(request, db)) is not None
+    session_auth = await _resolve_consent_session(request, db)
+    signed_in_user = await _resolve_session_username(session_auth, db)
 
     safe_client = html.escape(client_id)
     safe_redirect = html.escape(redirect_uri or "(in-browser copy page)")
@@ -1640,7 +1655,44 @@ async def oauth2_authorize_endpoint(
         if normalized_mode == "web_page"
         else f"<div><strong>Redirect URI:</strong> {safe_redirect}</div>"
     )
-    auth_fields_html = _render_auth_fields_html(has_session)
+    hidden_fields = (
+        f'<input type="hidden" name="csrf_token" value="{safe_csrf}" />'
+        f'<input type="hidden" name="response_type" value="{safe_response_type}" />'
+        f'<input type="hidden" name="response_mode" value="{safe_response_mode}" />'
+        f'<input type="hidden" name="client_id" value="{safe_client}" />'
+        f'<input type="hidden" name="redirect_uri" value="{safe_redirect_raw}" />'
+        f'<input type="hidden" name="scope" value="{safe_scope_raw}" />'
+        f'<input type="hidden" name="state" value="{safe_state}" />'
+        f'<input type="hidden" name="code_challenge" value="{safe_pkce_c}" />'
+        f'<input type="hidden" name="code_challenge_method" value="{safe_pkce_m}" />'
+    )
+    if signed_in_user is not None:
+        action_section_html = (
+            '<form method="post" action="/oauth2/authorize">'
+            f"{hidden_fields}"
+            f"{_render_signed_in_auth_html(signed_in_user)}"
+            '<button type="submit">Authorize Integration</button>'
+            "</form>"
+        )
+    else:
+        signin_url = _build_pawsitive_signin_url(request)
+        action_section_html = (
+            f"{_render_signed_out_prompt_html(signin_url)}"
+            "<details>"
+            "<summary>Advanced: Authorize with an existing Personal Access Token</summary>"
+            '<form method="post" action="/oauth2/authorize">'
+            f"{hidden_fields}"
+            '<label for="oauth-token-input">Personal Access Token or Session Token</label>'
+            '<input id="oauth-token-input" name="token" type="password" autocomplete="off" '
+            'placeholder="paw_pat_... token" required />'
+            '<label class="check-row">'
+            '<input type="checkbox" name="remember_session" value="1" checked />'
+            "<span>Keep me signed in on this browser for future approvals</span>"
+            "</label>"
+            '<button type="submit">Authorize with Token</button>'
+            "</form>"
+            "</details>"
+        )
     consent_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1658,19 +1710,7 @@ async def oauth2_authorize_endpoint(
       {delivery_line}
       <div><strong>Scopes:</strong> {safe_scopes}</div>
     </div>
-    <form method="post" action="/oauth2/authorize">
-      <input type="hidden" name="csrf_token" value="{safe_csrf}" />
-      <input type="hidden" name="response_type" value="{safe_response_type}" />
-      <input type="hidden" name="response_mode" value="{safe_response_mode}" />
-      <input type="hidden" name="client_id" value="{safe_client}" />
-      <input type="hidden" name="redirect_uri" value="{safe_redirect_raw}" />
-      <input type="hidden" name="scope" value="{safe_scope_raw}" />
-      <input type="hidden" name="state" value="{safe_state}" />
-      <input type="hidden" name="code_challenge" value="{safe_pkce_c}" />
-      <input type="hidden" name="code_challenge_method" value="{safe_pkce_m}" />
-      {auth_fields_html}
-      <button type="submit">Authorize Integration</button>
-    </form>
+    {action_section_html}
   </div>
 </body>
 </html>"""
@@ -1829,7 +1869,8 @@ async def oauth2_device_verify_get_endpoint(
     """RFC 8628 Device Verification UI (GET /oauth2/device)."""
     csrf_nonce = secrets.token_urlsafe(24)
     csrf_token = create_device_csrf_token(csrf_nonce)
-    has_session = (await _resolve_consent_session(request, db)) is not None
+    session_auth = await _resolve_consent_session(request, db)
+    signed_in_user = await _resolve_session_username(session_auth, db)
 
     normalized_code = AuthService.normalize_device_user_code(user_code) if user_code.strip() else ""
     preview_html = ""
@@ -1860,7 +1901,47 @@ async def oauth2_device_verify_get_endpoint(
 
     safe_user_code = html.escape(normalized_code)
     safe_csrf = html.escape(csrf_token)
-    auth_fields_html = _render_auth_fields_html(has_session)
+    if signed_in_user is not None:
+        device_action_html = (
+            '<form method="post" action="/oauth2/device">'
+            f'<input type="hidden" name="csrf_token" value="{safe_csrf}" />'
+            '<label for="device-user-code">Device Code</label>'
+            '<input id="device-user-code" class="code-input" name="user_code" type="text" '
+            f'value="{safe_user_code}" placeholder="XXXX-XXXX" autocomplete="off" '
+            'data-user-code-input="1" required />'
+            f"{_render_signed_in_auth_html(signed_in_user)}"
+            '<div class="btn-row">'
+            '<button type="submit" name="action" value="approve">Approve Device</button>'
+            '<button type="submit" name="action" value="deny" class="btn-danger">Deny</button>'
+            "</div>"
+            "</form>"
+        )
+    else:
+        signin_url = _build_pawsitive_signin_url(request)
+        device_action_html = (
+            f"{_render_signed_out_prompt_html(signin_url)}"
+            "<details>"
+            "<summary>Advanced: Authorize with an existing Personal Access Token</summary>"
+            '<form method="post" action="/oauth2/device">'
+            f'<input type="hidden" name="csrf_token" value="{safe_csrf}" />'
+            '<label for="device-user-code">Device Code</label>'
+            '<input id="device-user-code" class="code-input" name="user_code" type="text" '
+            f'value="{safe_user_code}" placeholder="XXXX-XXXX" autocomplete="off" '
+            'data-user-code-input="1" required />'
+            '<label for="device-token-input">Personal Access Token or Session Token</label>'
+            '<input id="device-token-input" name="token" type="password" autocomplete="off" '
+            'placeholder="paw_pat_... token" required />'
+            '<label class="check-row">'
+            '<input type="checkbox" name="remember_session" value="1" checked />'
+            "<span>Keep me signed in on this browser for future approvals</span>"
+            "</label>"
+            '<div class="btn-row">'
+            '<button type="submit" name="action" value="approve">Approve Device</button>'
+            '<button type="submit" name="action" value="deny" class="btn-danger">Deny</button>'
+            "</div>"
+            "</form>"
+            "</details>"
+        )
     device_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1875,26 +1956,7 @@ async def oauth2_device_verify_get_endpoint(
     <h1>Authorize Device</h1>
     <p>Enter the verification code shown in your external application to grant telemetry access.</p>
     {preview_html}
-    <form method="post" action="/oauth2/device">
-      <input type="hidden" name="csrf_token" value="{safe_csrf}" />
-      <label for="device-user-code">Device Code</label>
-      <input
-        id="device-user-code"
-        class="code-input"
-        name="user_code"
-        type="text"
-        value="{safe_user_code}"
-        placeholder="XXXX-XXXX"
-        autocomplete="off"
-        data-user-code-input="1"
-        required
-      />
-      {auth_fields_html}
-      <div class="btn-row">
-        <button type="submit" name="action" value="approve">Approve Device</button>
-        <button type="submit" name="action" value="deny" class="btn-danger">Deny</button>
-      </div>
-    </form>
+    {device_action_html}
   </div>
 </body>
 </html>"""
