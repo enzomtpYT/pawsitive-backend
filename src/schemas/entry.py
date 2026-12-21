@@ -137,7 +137,7 @@ class DayEntrySchema(BaseModel):
     scores: JsonIntList = Field(default_factory=list, max_length=100)
     score_timestamps: JsonIntList = Field(default_factory=list, max_length=100)
     palette_id: str = Field(default="classic", max_length=64)
-    notes: str | None = Field(default=None, max_length=200_000)
+    notes: str | None = None
     tags: JsonStrList = Field(default_factory=list, max_length=200)
     emotions: JsonStrList = Field(default_factory=list, max_length=200)
     habits: JsonHabitsDict = Field(default_factory=dict)
