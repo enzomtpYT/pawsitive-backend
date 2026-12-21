@@ -10,6 +10,9 @@
 
 > High-performance, asynchronous FastAPI backend coordinating local-first cloud synchronization, Zero-Knowledge End-to-End Encryption (E2EE) key slot management, dual-format backup/restore, deduplicated media storage, and scoped OAuth2 / Personal Access Token authentication for **Pawsitive** (Mobile & Web) and wearable heart-rate telemetry integrations.
 
+> [!WARNING]
+> **AI-Generated ("Vibecoded") Software:** This project has been heavily vibecoded with AI assistance. It has **not** undergone a formal security audit and may contain bugs, architectural flaws, or security vulnerabilities. Use at your own risk and review the code before relying on it in production or with sensitive data.
+
 ---
 
 ## Table of Contents
