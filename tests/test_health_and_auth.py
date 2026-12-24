@@ -7,7 +7,7 @@ def test_health_endpoints(client: TestClient) -> None:
     data = res.json()
     assert data["status"] == "healthy"
     assert data["database"] == "connected"
-    assert data["version"] == "1.3.0"
+    assert data["version"] == "1.3.1"
     assert data["protocol_version"] == 1
     assert data["min_client_version"] == "1.0.0"
     if "features" in data:

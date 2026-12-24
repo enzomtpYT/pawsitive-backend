@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     # Application
     app_name: str = "Pawsitive Backend"
-    app_version: str = "1.3.0"
+    app_version: str = "1.3.1"
     protocol_version: int = 1
     min_client_version: str = "1.0.0"
     environment: Literal["development", "production", "testing"] = "development"
